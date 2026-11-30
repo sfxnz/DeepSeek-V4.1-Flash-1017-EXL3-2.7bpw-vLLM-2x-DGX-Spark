@@ -11,9 +11,9 @@ model:
 image:
   base: vllm/vllm-openai:deepseekv41-flash-0909
   digest: sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58
-  # Kernel image e18-perf3 (Stage 1 startup + T2-2/T2-3/T2-4 prefill kernels): docker/Dockerfile
-  # (from scratch) or docker/Dockerfile.e18 (layered on e16-rows).
-  local_tag: &image dsv41-flash-exl3-sm121:e18-perf3
+  # Kernel image e19-perf4 (perf4 SOL campaign): docker/Dockerfile
+  # (from scratch) or docker/Dockerfile.e19 (layered on e18-perf3).
+  local_tag: &image dsv41-flash-exl3-sm121:e19-perf4
   build: docker/Dockerfile
 
 engine:
@@ -58,7 +58,7 @@ serve:
     MAX_NUM_SEQS: 4
     UTIL: 0.75
     KV_CACHE_DTYPE: fp8
-    KV_CACHE_MEMORY: 4160749568
+    KV_CACHE_MEMORY: 5368709120
     DSV41_KV_PACKED_GROUPS: 1
     BLOCK_SIZE: 64
     PREFIX_CACHE_RETENTION_INTERVAL: 4096
