@@ -1,6 +1,6 @@
 # Serve DeepSeek-V4.1-Flash-1017 EXL3 2.7 bpw on 2× DGX Spark
 
-Serve an EXL3 pack of [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) (source commit `1bae0e1088993b9b82de08f59de5be5a34e42170`, MIT) across two NVIDIA DGX Spark (GB10) nodes at tensor-parallel 2 with vLLM. The pack is [sfxnz/DeepSeek-V4.1-Flash-1017-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3) at revision `2.7bpw-mcg-hq`. The image is `dsv41-flash-exl3-sm121:e15-kbits`. The served model name is `deepseek-ai/DeepSeek-V4.1-Flash-1017`.
+Serve an EXL3 pack of [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) (source commit `1bae0e1088993b9b82de08f59de5be5a34e42170`, MIT) across two NVIDIA DGX Spark (GB10) nodes at tensor-parallel 2 with vLLM. The pack is [sfxnz/DeepSeek-V4.1-Flash-1017-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3) at revision `2.7bpw-mcg-hq`. The image is `dsv41-flash-exl3-sm121:e16-rows` (or `e17-startup` with Stage 1 startup prebuilds). The served model name is `deepseek-ai/DeepSeek-V4.1-Flash-1017`.
 
 Native MXFP4 and MXFP8 weights are about 510 GB and do not fit 2× Spark UMA. The pack re-encodes only the routed experts (40 layers × 384, source MXFP4) as EXL3 MCG trellis with an integer K in {2, 3, 4} per layer and projection group (GU = gate+up, D = down). The routed mean is exactly 2.70 bpw. K is not uniform: the allocation puts the bits where the measured sensitivity of the official 1017 model is highest. Jointly perturbed, the chosen allocation scores KL_eq 0.050, against 0.088 for uniform 3/2 at 2.67 bpw and 0.137 for uniform 2/2 at 2.0 bpw ([How the pack was made](#how-the-pack-was-made)). The experts are encoded with real activation Hessians. Everything else keeps the source dtypes, the lm_head is MXFP8, and the Engram tables stay on NVMe (`DSV41_ENGRAM_DISK=1`).
 
@@ -419,6 +419,19 @@ python3 tools/build_pack_1017.py assemble --node spark1 --out <out dir> \
 
 spark2 needs the same snapshot: copy spark1's built shards to `<out dir>/shards/` on spark2 and run the same `assemble --node spark2 --state-host spark1` there (it hard-links spark2's own source copy), or copy the snapshot directory. Then `./run.sh`. `--hessian-mode identity` is the uncalibrated fallback (H = I, no Hessians needed). The release pack used `real`. Pick K from a measured allocation only (`--alloc`).
 
-## License
+## Licenses and credits
 
-MIT for the scripts. Model weights are MIT from DeepSeek. `vllm-exl3` is AGPL-3.0.
+See [NOTICE](NOTICE) for full third-party attribution and upstream license notices.
+
+| Component | Source / Pin | License |
+|---|---|---|
+| Recipe scripts, patches, harnesses | This repository (`LICENSE`) | MIT |
+| Source model weights | [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) @ `1bae0e1088993b9b82de08f59de5be5a34e42170` | MIT |
+| EXL3 2.70 bpw weight pack | [sfxnz/DeepSeek-V4.1-Flash-1017-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3) @ `2.7bpw-mcg-hq` | MIT |
+| Base container & vLLM backports | `vllm/vllm-openai:deepseekv41-flash-0909` (`sha256:d84a1232...`); [vllm-project/vllm](https://github.com/vllm-project/vllm) PR #60996, v0.32rc1, CED replay | Apache-2.0 (vLLM) + NVIDIA CUDA EULA |
+| `vllm-exl3` plugin & p2b kernels | [vcruz305/vllm-exl3](https://github.com/vcruz305/vllm-exl3) @ `d3cfd394920360d69f820d2dc96f8292a9e10283` | AGPL-3.0-only (network-serving source obligation applies to patched builds) |
+| `exllamav3` kernels & headers | [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3) @ `5be886578ec80324c2c715269387be2058724b6e` | MIT (Copyright (c) 2025 Turboderp) |
+| `deepseek-recipe` API gateway wheel | [deepseek-ai/deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) `0.2.0` (`sha256:7c31fa6e...`) | MIT |
+| Vendored eval suites | GSM8K (OpenAI), MMLU (Hendrycks et al.), Project Gutenberg (`tests/quality/README.md`) | MIT / Public Domain |
+
+Community inspirations credited in `NOTICE`: MiaAI-Lab (post-load shard page-cache drop and prefix-cache retention interval observations on GB10 UMA) and Tech2Wild / Kai (disk-backed Engram safetensors read pattern).

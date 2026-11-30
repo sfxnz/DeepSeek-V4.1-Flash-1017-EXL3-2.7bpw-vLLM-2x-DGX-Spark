@@ -1,0 +1,57 @@
+NOTICE: Third-Party Software, Weights, and Attribution
+
+This repository (MIT License; see LICENSE) packages scripts, patches, and
+evaluation harnesses for serving DeepSeek-V4.1-Flash-1017 EXL3 on 2x NVIDIA
+DGX Spark (GB10, sm_121). It builds upon and adapts the following pinned
+third-party components and upstream contributions:
+
+1. DeepSeek-V4.1-Flash-1017 (source model weights)
+   - Source: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017
+   - Pinned revision: 1bae0e1088993b9b82de08f59de5be5a34e42170
+   - License: MIT License (Copyright (c) DeepSeek)
+
+2. DeepSeek-V4.1-Flash-1017-EXL3 (quantized 2.70 bpw pack)
+   - Source: https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3
+   - Pinned revision: 2.7bpw-mcg-hq
+   - License: MIT License
+
+3. vLLM base container and upstream vLLM backports
+   - Base image: vllm/vllm-openai:deepseekv41-flash-0909
+     (sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58)
+   - Upstream repo: https://github.com/vllm-project/vllm
+   - Adapted backports: PR #60996 (packed KV cache groups and batched SWA
+     metadata), v0.32rc1 ragged indexer decode guard, and CED decoder replay
+     (#58132 / #59532 / #59894).
+   - License: Apache License 2.0 (vLLM) + NVIDIA CUDA EULA (container CUDA
+     runtime components).
+
+4. vllm-exl3 (vLLM EXL3 quantization plugin and p2b CUDA MoE kernels)
+   - Source: https://github.com/vcruz305/vllm-exl3
+   - Pinned commit: d3cfd394920360d69f820d2dc96f8292a9e10283
+   - License: GNU Affero General Public License v3.0 only (AGPL-3.0-only).
+   - Note: Patches applied to vllm-exl3 during container build live under
+     docker/patch/widen_p2b_*.py in this repository; AGPL-3.0 source
+     disclosure obligations apply when serving patched vllm-exl3 over a
+     network.
+
+5. ExLlamaV3 (trellis quantization, exl3_moe kernels, and headers)
+   - Source: https://github.com/turboderp-org/exllamav3
+   - Pinned commits: 5be886578ec80324c2c715269387be2058724b6e (serve image),
+     958ec933 (quant151 image)
+   - License: MIT License (Copyright (c) 2025 Turboderp)
+
+6. deepseek-recipe (DeepSeek API front-end library for gateway/dsv41_gateway.py)
+   - Source: https://github.com/deepseek-ai/deepseek-recipe (PyPI wheel
+     deepseek_recipe-0.2.0-cp310-abi3-manylinux_2_28_aarch64.whl,
+     sha256:7c31fa6ed6ff8319670fa6efdf682e724f4e78f76218f6d08dfc4c0d6f47a071)
+   - License: MIT License
+
+7. Vendored evaluation datasets (see tests/quality/README.md)
+   - GSM8K (OpenAI): MIT License
+   - MMLU (Dan Hendrycks et al.): MIT License
+   - Project Gutenberg excerpts: Public Domain
+
+8. Community inspirations and references
+   - MiaAI-Lab (https://github.com/MiaAI-Lab): post-load shard page-cache drop
+     hygiene and prefix-cache retention interval observations on GB10 UMA.
+   - Tech2Wild / Kai: disk-backed Engram safetensors read pattern.
