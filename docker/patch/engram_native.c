@@ -29,9 +29,11 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/aio_abi.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -213,6 +215,311 @@ done:
     st[ENG_ST_NOWAIT] = nowait;
     free(miss);
     free(state);
+    if (stats) memcpy(stats, st, sizeof st);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ O_DIRECT + Linux AIO
+ *
+ * Prefill gather path (DSV41_ENGRAM_PREFILL_DIRECT=1): reads cold Engram rows directly
+ * from NVMe via O_DIRECT + native Linux AIO (SYS_io_setup/io_submit/io_getevents),
+ * bypassing the page cache completely. Eliminates RWF_NOWAIT misses, WILLNEED, and
+ * DONTNEED XArray lock contention while leaving existing cached decode pages untouched
+ * and adding zero bytes to the page cache.
+ */
+
+static inline int sys_io_setup(unsigned nr, aio_context_t *ctx) {
+    long r = syscall(SYS_io_setup, nr, ctx);
+    return r < 0 ? -errno : 0;
+}
+
+static inline int sys_io_destroy(aio_context_t ctx) {
+    long r = syscall(SYS_io_destroy, ctx);
+    return r < 0 ? -errno : 0;
+}
+
+static inline int sys_io_submit(aio_context_t ctx, long nr, struct iocb **iocbpp) {
+    long r = syscall(SYS_io_submit, ctx, nr, iocbpp);
+    return r < 0 ? -errno : (int)r;
+}
+
+static inline int sys_io_getevents(aio_context_t ctx, long min_nr, long nr,
+                                   struct io_event *events, struct timespec *timeout) {
+    long r = syscall(SYS_io_getevents, ctx, min_nr, nr, events, timeout);
+    return r < 0 ? -errno : (int)r;
+}
+
+/* Probe the minimum valid O_DIRECT alignment (512 or 4096 B) for fd; 0 if unsupported. */
+int eng_dio_align(int fd) {
+    void *p = NULL;
+    if (posix_memalign(&p, 4096, 4096) != 0) return 0;
+    int align = 0;
+    if (pread(fd, p, 512, 0) >= 0) {
+        align = 512;
+    } else if (pread(fd, p, 4096, 0) >= 0) {
+        align = 4096;
+    }
+    free(p);
+    return align;
+}
+
+typedef struct {
+    aio_context_t ctx;
+    uint8_t *buf;
+    int qd;
+    int slot_bytes;
+} eng_aio_t;
+
+void *eng_aio_create(int qd, int slot_bytes) {
+    if (qd < 2) qd = 2;
+    if (qd > 512) qd = 512;
+    if (slot_bytes < 8192) slot_bytes = 8192;
+    eng_aio_t *a = (eng_aio_t *)calloc(1, sizeof *a);
+    if (!a) return NULL;
+    if (sys_io_setup((unsigned)qd, &a->ctx) < 0) {
+        free(a);
+        return NULL;
+    }
+    if (posix_memalign((void **)&a->buf, 4096, (size_t)qd * (size_t)slot_bytes) != 0) {
+        sys_io_destroy(a->ctx);
+        free(a);
+        return NULL;
+    }
+    a->qd = qd;
+    a->slot_bytes = slot_bytes;
+    return a;
+}
+
+void eng_aio_destroy(void *ptr) {
+    eng_aio_t *a = (eng_aio_t *)ptr;
+    if (!a) return;
+    if (a->ctx) sys_io_destroy(a->ctx);
+    free(a->buf);
+    free(a);
+}
+
+typedef struct {
+    int32_t row;
+    uint16_t in_off;
+    uint16_t len;
+    uint8_t is_scale;
+} eng_slot_meta_t;
+
+int eng_gather_bf16_aio(void *aio_ptr, int align,
+                        int w_fd, int64_t w_off, int s_fd, int64_t s_off, int dim, int sb,
+                        int64_t vocab_start, int64_t vocab_end, const int32_t *hash,
+                        int64_t tok_stride, int n_tok, int heads_valid, int local_heads,
+                        const float *lut, uint16_t *out, uint8_t *sw, uint8_t *ss,
+                        int64_t *stats) {
+    eng_aio_t *aio = (eng_aio_t *)aio_ptr;
+    int64_t st[ENG_NSTATS] = {0};
+    if (!aio || align <= 0 || (align & (align - 1)) != 0 ||
+        dim <= 0 || sb <= 0 || dim % sb != 0 || n_tok < 0 || local_heads <= 0 ||
+        heads_valid < 0 || heads_valid > local_heads)
+        return -EINVAL;
+    const int64_t rows = (int64_t)n_tok * local_heads;
+    const int qb = dim / sb;
+    const int64_t amask = (int64_t)(align - 1);
+    st[ENG_ST_ROWS] = rows;
+    st[ENG_ST_NOWAIT] = 2; /* direct AIO marker */
+    if (rows == 0) {
+        if (stats) memcpy(stats, st, sizeof st);
+        return 0;
+    }
+
+    size_t hcap = 16;
+    while (hcap < (size_t)rows * 2) hcap <<= 1;
+    const size_t hmask = hcap - 1;
+
+    const int qd = aio->qd;
+    const int slot_bytes = aio->slot_bytes;
+    int32_t *dup_of = (int32_t *)malloc((size_t)rows * sizeof(int32_t));
+    int32_t *uniq_rows = (int32_t *)malloc((size_t)rows * sizeof(int32_t));
+    int64_t *row_ids = (int64_t *)malloc((size_t)rows * sizeof(int64_t));
+    int64_t *ht_key = (int64_t *)malloc(hcap * sizeof(int64_t));
+    int32_t *ht_val = (int32_t *)malloc(hcap * sizeof(int32_t));
+    struct iocb *cbs = (struct iocb *)calloc((size_t)qd, sizeof(struct iocb));
+    struct iocb **ptrs = (struct iocb **)malloc((size_t)qd * sizeof(struct iocb *));
+    struct io_event *evs = (struct io_event *)malloc((size_t)qd * sizeof(struct io_event));
+    eng_slot_meta_t *meta = (eng_slot_meta_t *)malloc((size_t)qd * sizeof(eng_slot_meta_t));
+    int *free_slots = (int *)malloc((size_t)qd * sizeof(int));
+    int rc = 0;
+
+    if (!dup_of || !uniq_rows || !row_ids || !ht_key || !ht_val ||
+        !cbs || !ptrs || !evs || !meta || !free_slots) {
+        rc = -ENOMEM;
+        goto done;
+    }
+    memset(ht_val, -1, hcap * sizeof(int32_t));
+
+    int64_t n_owned = 0;
+    int64_t n_uniq = 0;
+    for (int64_t r = 0; r < rows; r++) {
+        const int t = (int)(r / local_heads), h = (int)(r % local_heads);
+        const int64_t id = h < heads_valid ? (int64_t)hash[(int64_t)t * tok_stride + h] : -1;
+        if (id < vocab_start || id >= vocab_end) {
+            dup_of[r] = -1;
+            continue;
+        }
+        n_owned++;
+        row_ids[r] = id;
+        size_t slot = ((uint64_t)id * 11400714819323198485ULL) & hmask;
+        int32_t found = -1;
+        while (ht_val[slot] >= 0) {
+            if (ht_key[slot] == id) {
+                found = ht_val[slot];
+                break;
+            }
+            slot = (slot + 1) & hmask;
+        }
+        if (found >= 0) {
+            dup_of[r] = found;
+        } else {
+            ht_key[slot] = id;
+            ht_val[slot] = (int32_t)r;
+            dup_of[r] = (int32_t)r;
+            uniq_rows[n_uniq++] = (int32_t)r;
+        }
+    }
+    st[ENG_ST_OWNED] = n_owned;
+    st[ENG_ST_MISS] = n_uniq;
+
+    int free_top = qd;
+    for (int i = 0; i < qd; i++) free_slots[i] = qd - 1 - i;
+
+    int64_t cur_u = 0;
+    int cur_part = 0; /* 0 = w, 1 = s */
+    int inflight = 0;
+    int pend_off = 0;
+    int pend_len = 0;
+
+    while (cur_u < n_uniq || pend_off < pend_len || inflight > 0) {
+        if (pend_off == pend_len) {
+            pend_off = 0;
+            pend_len = 0;
+            while (free_top > 0 && cur_u < n_uniq) {
+                int sl = free_slots[--free_top];
+                int32_t r = uniq_rows[cur_u];
+                int64_t id = row_ids[r];
+                int fd = cur_part == 0 ? w_fd : s_fd;
+                int64_t off = cur_part == 0 ? (w_off + id * dim) : (s_off + id * sb);
+                int len = cur_part == 0 ? dim : sb;
+                int64_t a_off = off & ~amask;
+                int64_t b_off = (off + len + amask) & ~amask;
+                size_t a_len = (size_t)(b_off - a_off);
+                if ((int)a_len > slot_bytes) {
+                    rc = -EINVAL;
+                    goto drain_err;
+                }
+                meta[sl].row = r;
+                meta[sl].in_off = (uint16_t)(off - a_off);
+                meta[sl].len = (uint16_t)len;
+                meta[sl].is_scale = (uint8_t)cur_part;
+
+                struct iocb *cb = &cbs[sl];
+                memset(cb, 0, sizeof *cb);
+                cb->aio_data = (uint64_t)sl;
+                cb->aio_lio_opcode = IOCB_CMD_PREAD;
+                cb->aio_fildes = (uint32_t)fd;
+                cb->aio_buf = (uint64_t)(uintptr_t)(aio->buf + (size_t)sl * (size_t)slot_bytes);
+                cb->aio_nbytes = (uint64_t)a_len;
+                cb->aio_offset = a_off;
+                ptrs[pend_len++] = cb;
+
+                if (cur_part == 0) {
+                    cur_part = 1;
+                } else {
+                    cur_part = 0;
+                    cur_u++;
+                }
+            }
+        }
+
+        while (pend_off < pend_len) {
+            int r = sys_io_submit(aio->ctx, pend_len - pend_off, ptrs + pend_off);
+            st[ENG_ST_SYSCALLS] += 1;
+            if (r < 0) {
+                if (r == -EINTR) continue;
+                if (r == -EAGAIN && inflight > 0) break;
+                rc = r;
+                goto drain_err;
+            }
+            pend_off += r;
+            inflight += r;
+        }
+
+        if (inflight > 0) {
+            long min_nr = (cur_u < n_uniq || pend_off < pend_len)
+                              ? (inflight >= qd / 2 ? qd / 4 : 1)
+                              : inflight;
+            if (min_nr > inflight) min_nr = inflight;
+            int got;
+            do {
+                got = sys_io_getevents(aio->ctx, min_nr, inflight, evs, NULL);
+                st[ENG_ST_SYSCALLS] += 1;
+            } while (got == -EINTR);
+            if (got < 0) {
+                rc = got;
+                goto drain_err;
+            }
+            for (int i = 0; i < got; i++) {
+                int sl = (int)evs[i].data;
+                int64_t res = evs[i].res;
+                eng_slot_meta_t m = meta[sl];
+                if (res < (int64_t)(m.in_off + m.len)) {
+                    rc = res < 0 ? (int)res : -EIO;
+                } else {
+                    const uint8_t *src = aio->buf + (size_t)sl * (size_t)slot_bytes + m.in_off;
+                    if (m.is_scale) {
+                        memcpy(ss + (int64_t)m.row * sb, src, (size_t)sb);
+                    } else {
+                        memcpy(sw + (int64_t)m.row * dim, src, (size_t)dim);
+                    }
+                }
+                free_slots[free_top++] = sl;
+                inflight--;
+            }
+            if (rc) goto drain_err;
+        }
+    }
+
+    for (int64_t r = 0; r < rows; r++) {
+        uint16_t *o = out + r * dim;
+        int32_t d = dup_of[r];
+        if (d < 0) {
+            memset(o, 0, (size_t)dim * sizeof *o);
+            continue;
+        }
+        if (d < r) {
+            memcpy(o, out + (int64_t)d * dim, (size_t)dim * sizeof *o);
+            continue;
+        }
+        const uint8_t *w = sw + r * dim, *s = ss + r * sb;
+        for (int b = 0; b < sb; b++) {
+            const float scale = bits_f32((uint32_t)s[b] << 23);
+            for (int j = 0; j < qb; j++)
+                o[b * qb + j] = f32_to_bf16_rne(lut[w[b * qb + j]] * scale);
+        }
+    }
+    goto done;
+
+drain_err:
+    while (inflight > 0) {
+        int got = sys_io_getevents(aio->ctx, 1, inflight, evs, NULL);
+        if (got <= 0) break;
+        inflight -= got;
+    }
+done:
+    free(free_slots);
+    free(meta);
+    free(evs);
+    free(ptrs);
+    free(cbs);
+    free(ht_val);
+    free(ht_key);
+    free(row_ids);
+    free(uniq_rows);
+    free(dup_of);
     if (stats) memcpy(stats, st, sizeof st);
     return rc;
 }

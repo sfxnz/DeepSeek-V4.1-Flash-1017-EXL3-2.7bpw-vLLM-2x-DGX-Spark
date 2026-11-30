@@ -143,6 +143,21 @@ def load(so: Path) -> ctypes.CDLL:
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # lut out sw ss
         ctypes.c_int, ctypes.c_void_p,  # flags stats
     ]
+    lib.eng_dio_align.restype = ctypes.c_int
+    lib.eng_dio_align.argtypes = [ctypes.c_int]
+    lib.eng_aio_create.restype = ctypes.c_void_p
+    lib.eng_aio_create.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.eng_aio_destroy.restype = None
+    lib.eng_aio_destroy.argtypes = [ctypes.c_void_p]
+    lib.eng_gather_bf16_aio.restype = ctypes.c_int
+    lib.eng_gather_bf16_aio.argtypes = [
+        ctypes.c_void_p, ctypes.c_int,  # aio align
+        ctypes.c_int, ctypes.c_int64, ctypes.c_int, ctypes.c_int64,  # w_fd w_off s_fd s_off
+        ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,  # dim sb vocab range
+        ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int,  # ids
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # lut out sw ss
+        ctypes.c_void_p,  # stats
+    ]
     return lib
 
 
