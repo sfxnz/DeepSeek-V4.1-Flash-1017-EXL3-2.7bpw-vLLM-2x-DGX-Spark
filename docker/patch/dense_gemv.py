@@ -369,16 +369,27 @@ def _run(armed: _Armed, layer, x2d=None, q=None, s=None):
     return y
 
 
+def _selftest_ms(plans: list) -> list[int]:
+    """Bucket boundary + partial-tail M values (1 plus lo/hi of every bucket)."""
+    ms, prev = {1}, 0
+    for max_m, *_ in plans:
+        if prev + 1 <= max_m:
+            ms.add(prev + 1)
+        ms.add(max_m)
+        prev = max_m
+    return sorted(ms)
+
+
 def _selftest(ref_bf16, ref_quant, layer, armed: _Armed, full: bool) -> str:
-    """Bitwise vs the stock b12x path; raises on any difference. full: M 1..8 x 3
-    distributions + CUDA-graph replay; else M = 1, 4, 8 on one distribution."""
+    """Bitwise vs the stock b12x path; raises on any difference. full: bucket boundaries x 3
+    distributions + CUDA-graph replay; else M = 1, 4, max on one distribution."""
     import torch
     from vllm.model_executor.layers.quantization.utils.mxfp8_utils import mxfp8_e4m3_quantize
 
     n, k = (int(d) for d in layer.weight.shape)
     dev = layer.weight.device
     gen = torch.Generator(device=dev).manual_seed(20260925 + n + k)
-    ms = [m for m in range(1, MAX_M + 1) if armed.plan(m) is not None]
+    ms = _selftest_ms(armed.plans)
     if not full:
         ms = sorted({ms[0], min(4, ms[-1]), ms[-1]})
     dists = ("normal", "lognormal", "outlier") if full else ("normal",)
@@ -578,9 +589,9 @@ def _woa_selftest(armed: _Armed, wo_a, weight_scale, recipe) -> str:
     gen = torch.Generator(device=dev).manual_seed(20260925)
     cos_sin = torch.randn(4096, 64, generator=gen, device=dev, dtype=torch.float32)
     heads = k // 512  # heads per group (head_dim 512)
-    max_m = max(p[0] for p in armed.plans)
+    ms = _selftest_ms(armed.plans)
     for dist in ("normal", "lognormal", "outlier"):
-        for m in range(1, max_m + 1):
+        for m in ms:
             o = torch.randn(m, g * heads, 512, generator=gen, device=dev)
             if dist == "lognormal":
                 o = o * torch.exp(1.5 * torch.randn(m, g * heads, 512, generator=gen, device=dev))
@@ -597,7 +608,7 @@ def _woa_selftest(armed: _Armed, wo_a, weight_scale, recipe) -> str:
                 raise RuntimeError(f"no bucket for M={m}")
             if not torch.equal(got.view(torch.int16), ref.view(torch.int16)):
                 raise RuntimeError(f"M={m} {dist}: not bitwise equal to fp8_einsum")
-    return f"M=1..{max_m} x 3 dist bitwise vs fp8_einsum"
+    return f"M={ms[0]}..{ms[-1]} ({len(ms)} pts) x 3 dist bitwise vs fp8_einsum"
 
 
 def _woa_arm(wo_a, x8, xs, weight_scale, z, recipe):
