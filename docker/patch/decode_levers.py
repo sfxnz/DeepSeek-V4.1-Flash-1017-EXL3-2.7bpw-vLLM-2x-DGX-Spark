@@ -329,6 +329,14 @@ def _install_moe_prefill_tc(env) -> None:
     print(f"dsv41: moe prefill tc: {moe_prefill_tc.install()}", flush=True)
 
 
+def _install_mhc_prefill(env) -> None:
+    if (env.get("DSV41_MHC_PREFILL_FUSED", "0") or "0") != "1":
+        return
+    import mhc_prefill
+
+    print(f"dsv41: mhc prefill fused: {mhc_prefill.install()}", flush=True)
+
+
 def _install_dspark_adaptive(env) -> None:
     if (env.get("DSV41_DSPARK_ADAPTIVE", "0") or "0") != "1":
         return
@@ -364,6 +372,7 @@ def install(env=None) -> None:
         ("swa-meta-batched", _install_swa_meta_batched),
         ("engram-wkv-tp", _install_engram_wkv_tp),
         ("moe-prefill-tc", _install_moe_prefill_tc),
+        ("mhc-prefill", _install_mhc_prefill),
         ("dspark-adaptive", _install_dspark_adaptive),
         ("router-gemv", _install_router_gemv),
         ("main-proj-overlap", _install_main_proj_overlap),
