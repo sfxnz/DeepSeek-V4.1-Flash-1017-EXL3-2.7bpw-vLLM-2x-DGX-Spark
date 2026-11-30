@@ -1331,6 +1331,21 @@ def _p_pm_qos():
 _patch("pm_qos", _p_pm_qos)
 
 
+# Double-buffered O_DIRECT safetensors loader + DSpark/VL shard filter (docker/patch/odirect_loader.py).
+def _p_odirect_loader():
+    import odirect_loader
+
+    state = odirect_loader.install()
+    if state == "off":
+        raise _PatchSkip("DSV41_ODIRECT_LOAD is not 1")
+    if state not in ("armed", "already armed"):
+        raise RuntimeError(f"odirect_loader {state}")
+    return state
+
+
+_patch("odirect_loader", _p_odirect_loader)
+
+
 # NCCL graph mixing off behind an eager-only twin communicator (docker/patch/nccl_eager_twin.py).
 # Runs at interpreter start, before any NCCL communicator exists in this process.
 def _p_nccl_eager_twin():

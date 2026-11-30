@@ -255,6 +255,7 @@ FORWARD_ENVS=(
   NCCL_CROSS_NIC=1
   NCCL_IB_MERGE_NICS=
   DSV41_JIT_CACHE_DIR=/cache/jit/dsv41
+  DSV41_ODIRECT_LOAD=1
 )
 for fwd in "${FORWARD_ENVS[@]}"; do
   fwd_name="${fwd%%=*}"
