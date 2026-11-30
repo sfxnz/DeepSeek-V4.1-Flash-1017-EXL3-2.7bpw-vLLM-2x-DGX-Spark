@@ -51,7 +51,7 @@ serve:
     HEAD_IP: 10.100.8.1
     WORKER_HOST: spark2
     IFACE: enp1s0f1np1
-    HCA: rocep1s0f1
+    HCA: rocep1s0f1,roceP2p1s0f1
     TP: *tp
     NNODES: *nnodes
     MAX_MODEL_LEN: 500000
