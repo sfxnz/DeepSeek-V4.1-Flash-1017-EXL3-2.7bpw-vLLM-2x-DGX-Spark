@@ -756,7 +756,7 @@ class ApiGatewayTests(unittest.TestCase):
                 self.assertTrue(any(name in a for a in _docker(res, role, "rm")), (role, name))
         # Never healthy: a minute (12 polls 5 s apart) after vLLM was ready.
         polls = [c for c in res["calls"] if c["tool"] == "curl" and c["argv"][-1] == f"http://127.0.0.1:{port}/health"]
-        self.assertEqual(len(polls), 12)
+        self.assertEqual(len(polls), 60)
 
     def test_busy_vllm_port_is_refused_before_anything_starts(self) -> None:
         _, dry_run, _ = _harness()

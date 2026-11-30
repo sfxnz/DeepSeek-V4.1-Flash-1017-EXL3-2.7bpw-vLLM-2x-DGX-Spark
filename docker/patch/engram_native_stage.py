@@ -54,7 +54,8 @@ LOG_DISARMED = "dsv41: engram native stage DISABLED ->"
 
 ENV_ON = "DSV41_ENGRAM_NATIVE_STAGE"
 SRC = Path(__file__).with_name("engram_native.c")
-CACHE_DIR = Path("/tmp/dsv41-native")  # container-local; rebuilt once per container
+PREBUILT_DIR = Path("/opt/dsv41-engram-native")
+CACHE_DIR = Path("/tmp/dsv41-native")  # container-local fallback; prefers PREBUILT_DIR or DSV41_JIT_CACHE_DIR
 ABI_VERSION = 1
 NSTATS = 5  # rows, owned, miss, syscalls, nowait (engram_native.c)
 DEFAULT_MAX_TOKENS = 64
@@ -103,10 +104,18 @@ def compile_cmd(src: Path, out: Path) -> list[str]:
     return ["gcc", "-O3", "-shared", "-fPIC", "-o", str(out), str(src)]
 
 
-def build(src: Path = SRC, cache_dir: Path = CACHE_DIR) -> Path:
-    """Compile src once per content hash; the .so is renamed into place."""
-    cache_dir = Path(cache_dir)
-    so = cache_dir / so_name(src.read_bytes())
+def build(src: Path = SRC, cache_dir: Path | None = None, prebuilt_dir: Path = PREBUILT_DIR) -> Path:
+    """Return prebuilt .so or compile src once per content hash; renamed into place."""
+    name = so_name(src.read_bytes())
+    if cache_dir is None:
+        prebuilt = Path(prebuilt_dir) / name
+        if prebuilt.is_file():
+            return prebuilt
+        jit_root = os.environ.get("DSV41_JIT_CACHE_DIR", "").strip()
+        cache_dir = Path(jit_root) / "engram-native" if jit_root else CACHE_DIR
+    else:
+        cache_dir = Path(cache_dir)
+    so = cache_dir / name
     if so.is_file():
         return so
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -388,3 +397,22 @@ def install() -> str:
     if early is not None:
         detail += f"; early hash armed (verify={engram_early_hash._STATE['verify_left']})"
     return detail
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Image build (docker/Dockerfile.e17): precompile engram_native.c into <prebuild>."""
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--prebuild", type=Path, required=True)
+    ap.add_argument("--src", type=Path, default=SRC)
+    args = ap.parse_args(argv)
+    so = build(src=args.src, cache_dir=args.prebuild)
+    lib = load(so)
+    assert lib.eng_abi_version() == ABI_VERSION
+    print(f"engram_native prebuilt {so} abi={ABI_VERSION}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
