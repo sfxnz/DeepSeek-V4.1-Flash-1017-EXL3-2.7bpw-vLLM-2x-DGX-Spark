@@ -77,6 +77,7 @@ PATCHES = {
     "dense_gemv.py": {"DSV41_DENSE_GEMV": "1"},  # opt-in lever; armed line expected when on
     "mhc_det.py": {"DSV41_MHC_DET_SPLITS": "16"},
     "mhc_det_overlap.py": {"DSV41_MHC_DET_SPLITS": "16", "DSV41_MHC_DET_OVERLAP": "1"},
+    "mhc_prefill.py": {"DSV41_MHC_PREFILL_FUSED": "1"},
     "chat_encoder_1017.py": {},  # sitecustomize rewrite, every process
     "image_16bit_gray.py": {"DSV41_IMAGE_16BIT_GRAY": "1"},  # sitecustomize rewrite, every process
     "dspark_adaptive.py": {"DSV41_DSPARK_ADAPTIVE": "1"},  # opt-in; armed line per rank when on
