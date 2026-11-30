@@ -238,6 +238,9 @@ class EnvTests(unittest.TestCase):
         self.assertTrue(epa.dontneed({}))
         self.assertTrue(epa.dontneed({"DSV41_ENGRAM_PREFILL_AHEAD_DONTNEED": ""}))
         self.assertFalse(epa.dontneed({"DSV41_ENGRAM_PREFILL_AHEAD_DONTNEED": "0"}))
+        self.assertTrue(epa.direct_aio({}))
+        self.assertTrue(epa.direct_aio({"DSV41_ENGRAM_PREFILL_DIRECT": ""}))
+        self.assertFalse(epa.direct_aio({"DSV41_ENGRAM_PREFILL_DIRECT": "0"}))
         self.assertIsNone(epa.cpus({}))
         self.assertEqual(epa.cpus({"DSV41_ENGRAM_PREFILL_AHEAD_CPUS": "0-4,10-14"}),
                          set(range(0, 5)) | set(range(10, 15)))
@@ -849,6 +852,46 @@ class EndToEndTests(unittest.TestCase):
         self.assertIsNone(s.core.job)
         self.assertEqual(s.step()["ahead"], 0)
         self.assertEqual(s.step()["ahead"], 384)
+
+
+class DirectAioTests(GatherFlagTests):
+    """O_DIRECT + Linux AIO prefill gather: bit-exact with duplicates/unowned and zero page-cache impact."""
+
+    def test_direct_aio_bit_exact_and_zero_page_cache(self) -> None:
+        tables = [(self.fd, W_OFF, self.fd, self.s_off, DIM, SB, 0, self.NROWS, 0)]
+        g = epa.Gather(self.lib, tables, 1, 12, 12, DIM, LUT.ctypes.data, nthreads=4, use_direct=True)
+        try:
+            if not g.direct_ready:
+                self.skipTest("O_DIRECT or Linux AIO not supported on temp filesystem")
+            self.assertIn(g.direct_align, (512, 4096))
+            rng = np.random.default_rng(77)
+            ids = rng.integers(0, self.NROWS, (300, 1, 12), dtype=np.int32)
+            # Inject duplicates, unowned rows (-1 and >= NROWS), and boundary rows (0 and NROWS - 1).
+            ids[20:40] = ids[0:20]
+            ids[5, 0, 2] = -1
+            ids[7, 0, 9] = self.NROWS + 5
+            ids[0, 0, 0] = 0
+            ids[1, 0, 0] = self.NROWS - 1
+
+            self.drop_all()
+            # Pre-warm a subset of rows to prove O_DIRECT leaves cached pages resident.
+            warm_ids = np.array([[100, 200, 300, 400]], dtype=np.int32)
+            self.gather(warm_ids, 1)
+            before = self.resident().copy()
+            self.assertTrue(before.any())
+
+            out = np.full((300, 12, DIM), 0xBEEF, dtype=np.uint16)
+            st = g.run(ids.ctypes.data, [(0, 300, epa.FLAG_NOWAIT | epa.FLAG_DONTNEED)], [out.ctypes.data])
+            after = self.resident()
+
+            ref = stock_rows(self.w, self.s, ids[:, 0, :], 12, 0, self.NROWS)
+            self.assertTrue(np.array_equal(out, ref))
+            self.assertEqual(st[0], 300 * 12)
+            self.assertLess(st[2], st[1])  # deduplication reduced unique I/Os
+            # Zero new pages added to page cache, zero previously cached pages evicted.
+            self.assertTrue(np.array_equal(before, after))
+        finally:
+            g.close()
 
 
 if __name__ == "__main__":

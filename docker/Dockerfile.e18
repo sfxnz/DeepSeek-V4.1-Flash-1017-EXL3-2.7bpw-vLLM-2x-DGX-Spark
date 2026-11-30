@@ -1,0 +1,47 @@
+# e18-perf3 (perf3 integrated image): e16-rows + Stage 1 cold startup (O_DIRECT loader,
+# Engram-safe weight_utils V2, prebuilt dense_gemv/engram_native/mhc_det) + T2-2 moe_prefill_tc
+# (2-CTA/SM gu_kernel + L2-slab pre-rotation) + T2-3 mhc_prefill (bit-exact fused prefill mHC)
+# + T2-4 engram_native (O_DIRECT 512B + Linux AIO prefill gather with in-block dedup).
+#   docker build --memory 24g --memory-swap 24g -f docker/Dockerfile.e18 -t dsv41-flash-exl3-sm121:e18-perf3 \
+#     --build-arg DSV41_GIT_REV=$(git rev-parse HEAD) \
+#     --build-arg DSV41_TREE_DIFF=$(git diff HEAD --binary -- docker | sha256sum | cut -c1-64) docker
+FROM dsv41-flash-exl3-sm121:e16-rows
+
+COPY patch /opt/dsv41-patch
+
+# 1. Upgrade weight_utils.py to V2: Engram-safe eager branch, monotonic safetensors offset order,
+# 1-shard-ahead WILLNEED, and per-shard DONTNEED.
+RUN python3 /opt/dsv41-patch/apply_engram_disk.py \
+      --engram /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4_1/common/engram.py \
+      --weights /usr/local/lib/python3.12/dist-packages/vllm/model_executor/model_loader/weight_utils.py \
+ && python3 -c "p = open('/usr/local/lib/python3.12/dist-packages/vllm/model_executor/model_loader/weight_utils.py').read(); assert 'DSV41_ENGRAM_DISK_V2' in p; print('weight_utils V2 ok')"
+
+# 2. Prebuild T2-2 moe_prefill_tc into /opt/dsv41-moe-prefill-tc/<source_tag>/.
+RUN TORCH_CUDA_ARCH_LIST=12.1a MAX_JOBS=4 python3 /opt/dsv41-patch/moe_prefill_tc.py \
+      --prebuild /opt/dsv41-moe-prefill-tc --arch 121a \
+ && python3 -c "import sys, torch; sys.path.insert(0, '/opt/dsv41-patch'); import moe_prefill_tc as m; tag = m.source_tag(); mod = m._load_prebuilt(tag); assert mod is not None and int(mod.ABI) == 1 and hasattr(mod, 'moe_prefill_tc'), tag; print('moe_prefill_tc T2-2 prebuilt ok', tag)" \
+ && find /opt/dsv41-moe-prefill-tc -name '*.o' -delete
+
+# 3. Prebuild dense_gemv_kernel.cu into /opt/dsv41-dense-gemv/<source_tag>/.
+RUN TORCH_CUDA_ARCH_LIST=12.1a MAX_JOBS=4 python3 /opt/dsv41-patch/dense_gemv.py \
+      --prebuild /opt/dsv41-dense-gemv --arch 121a \
+ && python3 -c "import sys, torch; sys.path.insert(0, '/opt/dsv41-patch'); import dense_gemv as m; tag = m.source_tag(); mod = m._load_prebuilt(tag); assert mod is not None, tag; print('dense_gemv prebuilt ok', tag)" \
+ && find /opt/dsv41-dense-gemv -name '*.o' -delete
+
+# 4. Prebuild T2-4 engram_native.c (O_DIRECT + Linux AIO) into /opt/dsv41-engram-native/.
+RUN python3 /opt/dsv41-patch/engram_native_stage.py --prebuild /opt/dsv41-engram-native \
+ && python3 -c "import sys; sys.path.insert(0, '/opt/dsv41-patch'); import engram_native_stage as m; p = m.build(); lib = m.load(p); assert str(p).startswith('/opt/dsv41-engram-native/') and hasattr(lib, 'eng_gather_bf16_aio'), p; print('engram_native T2-4 prebuilt ok', p)"
+
+# 5. Prebuild mhc_det.cu cubin into /opt/dsv41-mhc-det/ via NVRTC (CPU-only).
+RUN python3 /opt/dsv41-patch/mhc_det_rt.py --prebuild /opt/dsv41-mhc-det --arch sm_121a --src /opt/dsv41-patch/mhc_det.cu \
+ && python3 -c "import sys; sys.path.insert(0, '/opt/dsv41-patch'); import mhc_det_rt as m; from pathlib import Path; src = Path('/opt/dsv41-patch/mhc_det.cu').read_text(); p = m.PREBUILT_DIR / m.cubin_name(src, 'sm_121a'); assert p.is_file() and p.stat().st_size > 1024, p; print('mhc_det prebuilt ok', p, p.stat().st_size)"
+
+# 6. Prebuild T2-3 mhc_prefill.cu cubin into /opt/dsv41-mhc-prefill/ via NVRTC (CPU-only).
+RUN python3 -c "import sys; sys.path.insert(0, '/opt/dsv41-patch'); from pathlib import Path; import mhc_prefill as m; p = m.prebuild_cubin(Path('/opt/dsv41-mhc-prefill'), 'sm_121a'); assert p.is_file() and p.stat().st_size > 1024, p; print('mhc_prefill T2-3 prebuilt ok', p, p.stat().st_size)"
+
+RUN cp /opt/dsv41-patch/sitecustomize.py /usr/lib/python3.12/sitecustomize.py \
+ && python3 -m py_compile /usr/lib/python3.12/sitecustomize.py
+LABEL dsv41.recipe.patches="shapes,mrow,cfg1,codebook,fshift,srcsort,coop,dataflow,kbits,rows,b12x_smalls,fix_o_proj_woa_fp8,woa_prepack,moe_prefill_tc_t22,dense_gemv_prebuilt,engram_native_aio_t24,mhc_det_prebuilt,mhc_prefill_t23,engram_eager_safe,odirect_load"
+ARG DSV41_GIT_REV=unknown
+ARG DSV41_TREE_DIFF=unknown
+LABEL dsv41.recipe.git_rev="$DSV41_GIT_REV" dsv41.recipe.tree_diff_sha256="$DSV41_TREE_DIFF"

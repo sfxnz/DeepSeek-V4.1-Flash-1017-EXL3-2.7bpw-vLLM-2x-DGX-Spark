@@ -43,6 +43,21 @@ int persistent_grid(Kernel kernel, int smem, int device)
     return grid;
 }
 
+// Per-device L2-resident slab buffer for gu_kernel pre-rotated inputs: [kSlabItems, 2, kMt1, hidden] fp16 (~20 MiB).
+half* slab_xrot_buf(int device, int hidden)
+{
+    static std::mutex mtx;
+    static std::unordered_map<int, at::Tensor> cache;
+    std::lock_guard<std::mutex> lock(mtx);
+    const int64_t need = (int64_t) kSlabItems * 2 * kMt1 * hidden;
+    auto it = cache.find(device);
+    if (it == cache.end() || it->second.numel() < need) {
+        auto opts = at::TensorOptions().dtype(at::kHalf).device(at::kCUDA, device);
+        cache[device] = at::empty({need}, opts);
+    }
+    return reinterpret_cast<half*>(cache[device].data_ptr());
+}
+
 template <int KG, bool BF16>
 void launch_gu(int device, cudaStream_t stream, const void* x, int hidden, int inter, const Tables& tb,
                const int* tok, const int4* items, int* ctrl, half* a2, float limit)
@@ -50,7 +65,11 @@ void launch_gu(int device, cudaStream_t stream, const void* x, int hidden, int i
     auto kernel = gu_kernel<KG, BF16>;
     const int smem = gu_smem_bytes(KG);
     const int grid = persistent_grid(kernel, smem, device);
-    kernel<<<grid, kThreads, smem, stream>>>(x, hidden, inter, tb, tok, items, ctrl, a2, limit);
+    half* x_rot = slab_xrot_buf(device, hidden);
+    Tables tb_arg = tb;
+    void* args[] = {&x, &hidden, &inter, &tb_arg, &tok, &items, &ctrl, &a2, &limit, &x_rot};
+    check_cuda(cudaLaunchCooperativeKernel((const void*) kernel, dim3(grid), dim3(kThreads), args, smem, stream),
+               "gu_kernel cooperative launch");
 }
 
 template <int KD>

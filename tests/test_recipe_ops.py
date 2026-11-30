@@ -347,6 +347,7 @@ ENGAGED_LOG = "\n".join(
         "(Worker_TP0 pid=1) dsv41: p2b coop dataflow kernel engaged (DSV41_P2B_COOP=2)",
         "(Worker_TP0 pid=1) dsv41: dense GEMV armed: qkv_a",
         "(Worker_TP0 pid=1) dsv41: mhc det engaged: target: 81 fn packed",
+        "(Worker_TP0 pid=1) dsv41: mhc prefill fused self-check bit-exact (T=64)",
         "(Worker_TP0 pid=1) dsv41: engram native stage self-check bit-exact",
         "(Worker_TP0 pid=1) dsv41: engram early hash matches the stock hash",
         "(Worker_TP0 pid=1) dsv41: attention t2r dedup reuse bit-exact",

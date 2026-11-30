@@ -120,6 +120,12 @@ def dontneed(env=None) -> bool:
     return (env.get("DSV41_ENGRAM_PREFILL_AHEAD_DONTNEED", "") or "1") == "1"
 
 
+def direct_aio(env=None) -> bool:
+    """Use O_DIRECT + Linux AIO for prefill runs (FLAG_DONTNEED); 0 forces buffered I/O."""
+    env = os.environ if env is None else env
+    return (env.get("DSV41_ENGRAM_PREFILL_DIRECT", "") or "1") == "1"
+
+
 def cpus(env=None) -> set | None:
     """CPU set for the gather threads ("0-4,10-14"); None = no pinning."""
     env = os.environ if env is None else env
@@ -292,27 +298,82 @@ def token_window(rows, start: int, length: int, depth: int):
 
 
 class Gather:
-    """eng_gather_bf16 over token-row runs, TOK_BLOCK tokens per call, on a thread pool.
+    """eng_gather_bf16 (or O_DIRECT + Linux AIO eng_gather_bf16_aio) over token-row runs,
+    TOK_BLOCK tokens per call, on a thread pool.
 
     tables: [(w_fd, w_off, s_fd, s_off, dim, sb, vocab_start, vocab_end, layer)].
     Hash ids are int32 [tokens, layers, heads_valid] rows; outputs are bf16
     [tokens, local_heads, dim] buffers given by address.
     """
 
+    AIO_QD = 64
+
     def __init__(self, lib, tables, nl: int, heads_valid: int, local_heads: int, dim: int,
-                 lut_ptr: int, nthreads: int, cpu_set=None):
+                 lut_ptr: int, nthreads: int, cpu_set=None, use_direct: bool = False):
         import numpy as np
 
         self.lib, self.tables = lib, list(tables)
         self.nl, self.hv, self.lh, self.dim = nl, heads_valid, local_heads, dim
         self.lut_ptr = lut_ptr
+        self._direct_fds: list[int] = []
+        self._direct_tables: list[tuple[int, int, int]] = []  # (dw_fd, ds_fd, align) per table
+        self._aio_ctxs: list[int] = []
+        self.direct_align = 0
+        self.direct_ready = False
+        if use_direct:
+            self._init_direct(nthreads)
         self.pool = ThreadPoolExecutor(max_workers=nthreads, thread_name_prefix="dsv41-pa-gather",
                                        initializer=_pin, initargs=(cpu_set,))
         self.scratch = queue.SimpleQueue()
         rows, sb = TOK_BLOCK * local_heads, max(t[5] for t in self.tables)
-        for _ in range(nthreads):
+        for i in range(nthreads):
+            aio = self._aio_ctxs[i] if self.direct_ready else None
             self.scratch.put((np.empty((rows, dim), np.uint8), np.empty((rows, sb), np.uint8),
-                              (ctypes.c_int64 * NSTATS)()))
+                              (ctypes.c_int64 * NSTATS)(), aio))
+
+    def _init_direct(self, nthreads: int) -> None:
+        """Open O_DIRECT descriptors and per-thread Linux AIO contexts; fall back cleanly on error."""
+        if not hasattr(self.lib, "eng_gather_bf16_aio") or not hasattr(os, "O_DIRECT"):
+            return
+        opened: dict[int, int] = {}
+        dtables: list[tuple[int, int, int]] = []
+        max_align = 0
+        try:
+            for w_fd, _, s_fd, _, dim, sb, _, _, _ in self.tables:
+                for fd in (w_fd, s_fd):
+                    if fd not in opened:
+                        dfd = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_DIRECT)
+                        opened[fd] = dfd
+                dw_fd, ds_fd = opened[w_fd], opened[s_fd]
+                aw = int(self.lib.eng_dio_align(dw_fd))
+                a_s = int(self.lib.eng_dio_align(ds_fd))
+                if aw <= 0 or a_s <= 0:
+                    raise OSError("O_DIRECT alignment probe failed")
+                align = max(aw, a_s)
+                max_align = max(max_align, align)
+                dtables.append((dw_fd, ds_fd, align))
+            max_row = max(max(t[4], t[5]) for t in self.tables)
+            slot_bytes = max(8192, (max_row + 2 * max_align + 4095) & ~4095)
+            ctxs = []
+            for _ in range(nthreads):
+                ctx = self.lib.eng_aio_create(self.AIO_QD, slot_bytes)
+                if not ctx:
+                    raise OSError("eng_aio_create failed")
+                ctxs.append(ctx)
+        except OSError:
+            for ctx in locals().get("ctxs", ()):
+                self.lib.eng_aio_destroy(ctx)
+            for dfd in opened.values():
+                try:
+                    os.close(dfd)
+                except OSError:
+                    pass
+            return
+        self._direct_fds = list(opened.values())
+        self._direct_tables = dtables
+        self._aio_ctxs = ctxs
+        self.direct_align = max_align
+        self.direct_ready = True
 
     def run(self, hash_ptr: int, runs, outs, cancel=None) -> list:
         """runs: [(a, b, flags)] token ranges; outs: one output address per table.
@@ -342,23 +403,43 @@ class Gather:
     def _one(self, t, b0, b1, flags, hash_ptr, out_ptr, cancel):
         if cancel is not None and cancel.is_set():
             return None
-        sw, ss, st = self.scratch.get()
+        sw, ss, st, aio = self.scratch.get()
         try:
             w_fd, w_off, s_fd, s_off, dim, sb, v0, v1, layer = self.tables[t]
             stride = self.nl * self.hv
-            rc = self.lib.eng_gather_bf16(
-                w_fd, w_off, s_fd, s_off, dim, sb, v0, v1,
-                hash_ptr + (b0 * stride + layer * self.hv) * 4, stride, b1 - b0, self.hv, self.lh,
-                self.lut_ptr, out_ptr + b0 * self.lh * dim * 2, sw.ctypes.data, ss.ctypes.data, flags, st,
-            )
+            h_ptr = hash_ptr + (b0 * stride + layer * self.hv) * 4
+            o_ptr = out_ptr + b0 * self.lh * dim * 2
+            if self.direct_ready and aio is not None and (flags & FLAG_DONTNEED):
+                dw_fd, ds_fd, align = self._direct_tables[t]
+                rc = self.lib.eng_gather_bf16_aio(
+                    aio, align, dw_fd, w_off, ds_fd, s_off, dim, sb, v0, v1,
+                    h_ptr, stride, b1 - b0, self.hv, self.lh,
+                    self.lut_ptr, o_ptr, sw.ctypes.data, ss.ctypes.data, st,
+                )
+            else:
+                rc = self.lib.eng_gather_bf16(
+                    w_fd, w_off, s_fd, s_off, dim, sb, v0, v1,
+                    h_ptr, stride, b1 - b0, self.hv, self.lh,
+                    self.lut_ptr, o_ptr, sw.ctypes.data, ss.ctypes.data, flags, st,
+                )
             if rc:
                 raise OSError(-rc, f"eng_gather_bf16 layer {layer} rows {b0}:{b1}: {os.strerror(-rc)}")
             return list(st)
         finally:
-            self.scratch.put((sw, ss, st))
+            self.scratch.put((sw, ss, st, aio))
 
     def close(self) -> None:
         self.pool.shutdown(wait=True)
+        for ctx in self._aio_ctxs:
+            self.lib.eng_aio_destroy(ctx)
+        self._aio_ctxs.clear()
+        for dfd in self._direct_fds:
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+        self._direct_fds.clear()
+        self.direct_ready = False
 
 
 # ------------------------------------------------------------- read-ahead core (no torch)
@@ -524,8 +605,9 @@ class Ahead:
         self.cap = cap_tokens(stager.max_tokens, env)
         self.lut = _lut(torch)
         cpu_set = cpus(env)
+        use_direct = dontneed(env) and direct_aio(env)
         self.gather = Gather(lib, tables, self.nl, self.hv, self.lh, self.dim, self.lut.data_ptr(), threads(env),
-                             cpu_set)
+                             cpu_set, use_direct=use_direct)
         hs = stager.hash_state
         consts = hash_consts(hs.token_map.cpu(), hs.multipliers.cpu(), hs.primes.cpu(), hs.offsets.cpu(),
                              hs.pad_id, dead_ids)
@@ -722,12 +804,13 @@ def install() -> str:
             if getattr(hash_state, "use_slot_cache", False):
                 raise RuntimeError("V1 slot-cache hash state: lookbacks are not the prompt tokens")
             self._eng_pa = Ahead(self, torch, ens._lib(), dead)
+            direct_desc = f"{self._eng_pa.gather.direct_align}B" if self._eng_pa.gather.direct_ready else "off"
             print(
                 "dsv41: engram prefill ahead armed (%d tables, read-ahead %d tokens = %.1f MiB pinned "
-                "at first use, threads=%d, cpus=%s, verify=%d, dontneed=%d, above %d tokens)"
+                "at first use, threads=%d, cpus=%s, verify=%d, dontneed=%d, direct=%s, above %d tokens)"
                 % (len(self._eng_pa.gather.tables), self._eng_pa.cap, self._eng_pa.mib, threads(),
                    os.environ.get("DSV41_ENGRAM_PREFILL_AHEAD_CPUS") or "any", _STATE["verify_left"],
-                   int(dontneed()), self._eng_pa.small),
+                   int(dontneed()), direct_desc, self._eng_pa.small),
                 flush=True,
             )
         except Exception as exc:  # noqa: BLE001
