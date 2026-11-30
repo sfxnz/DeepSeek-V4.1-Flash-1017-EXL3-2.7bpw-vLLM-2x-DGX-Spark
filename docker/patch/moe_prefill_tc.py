@@ -224,7 +224,9 @@ def ext():
             mod = _load_prebuilt(tag)
             if mod is None:
                 print(f"dsv41: moe prefill tc: no prebuilt kernel for {tag}, compiling (1-2 min)", flush=True)
-                mod = build(Path(f"/tmp/dsv41-moe-prefill-tc-{tag}"), MODULE_PREFIX + tag)
+                jit_root = os.environ.get("DSV41_JIT_CACHE_DIR", "").strip()
+                build_dir = Path(jit_root) / f"moe-prefill-tc-{tag}" if jit_root else Path(f"/tmp/dsv41-moe-prefill-tc-{tag}")
+                mod = build(build_dir, MODULE_PREFIX + tag)
             if int(getattr(mod, "ABI", 0)) != 1:
                 raise RuntimeError(f"unexpected kernel ABI {getattr(mod, 'ABI', None)}")
             _ext_mod = mod

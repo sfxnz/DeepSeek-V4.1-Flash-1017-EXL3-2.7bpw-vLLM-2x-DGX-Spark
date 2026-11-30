@@ -46,19 +46,17 @@ INSTALL_OLD = '''    def load_weights(self, weights: Iterable[tuple[str, torch.T
         loaded_params = loader.load_weights(mapped)'''
 
 INSTALL_NEW = '''    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        # Map HF names into this wrapper's namespace up front and sort, so
-        # the "language_model." group reaches the child loader as one
-        # contiguous block (AutoWeightsLoader delegates per contiguous group,
-        # and the child's load_weights finalizes fused expert weights, which
-        # must not run on a partially loaded model).
-        mapped = sorted(self.hf_to_vllm_mapper.apply(weights), key=lambda x: x[0])
+        # Map HF names into this wrapper's namespace so the "language_model."
+        # group reaches the child loader as one contiguous block
+        # (AutoWeightsLoader delegates per contiguous group, and the child's
+        # load_weights finalizes fused expert weights, which must not run on a
+        # partially loaded model).
         loader = AutoWeightsLoader(self)
-        # ''' + MARKER + ''' drain-in-place: H2D copies pin each source
-        # tensor's host pages until the tensor is freed; retaining the whole
-        # sorted list (184k expert tensors) balloons host anon ~27 GiB stock /
-        # ~53 GiB G8 (OOM). Yield the identical order but drop each item as
-        # consumed. The list moves into a box and `mapped` is deleted, so the
-        # generator holds the only reference to it.
+        # ''' + MARKER + ''' shard-local streaming partition: stream every
+        # language_model.* tensor directly in safetensors file-offset order
+        # (contiguous group, O(1) retained tensors, sequential NVMe I/O) and
+        # buffer/sort only the small non-language_model tensors (vision/aligner
+        # ~0.97 GiB), draining them in place.
         # Gate: DSV41_LOAD_PF_G8=1 or DSV41_STREAM_FEED=1.
         import os as _os
 
@@ -67,18 +65,24 @@ INSTALL_NEW = '''    def load_weights(self, weights: Iterable[tuple[str, torch.T
             or _os.environ.get("DSV41_STREAM_FEED", "0") == "1"
         ):
 
-            def _drained(box):
-                lst = box[0]
-                box[0] = None
-                for _i in range(len(lst)):
-                    _item = lst[_i]
-                    lst[_i] = None
+            def _stream_partition(_src):
+                _non_lm = []
+                for _item in _src:
+                    if _item[0].startswith("language_model."):
+                        yield _item
+                    else:
+                        _non_lm.append(_item)
+                _non_lm.sort(key=lambda x: x[0])
+                for _i in range(len(_non_lm)):
+                    _item = _non_lm[_i]
+                    _non_lm[_i] = None
                     yield _item
 
-            _box = [mapped]
-            del mapped
-            loaded_params = loader.load_weights(_drained(_box))
+            loaded_params = loader.load_weights(
+                _stream_partition(self.hf_to_vllm_mapper.apply(weights))
+            )
         else:
+            mapped = sorted(self.hf_to_vllm_mapper.apply(weights), key=lambda x: x[0])
             loaded_params = loader.load_weights(mapped)'''
 
 

@@ -115,6 +115,9 @@ WORKER_PATCH_DIR=".cache/dsv41-patch"
 # API gateway (API_GATEWAY=1, head only): its source, and where the deepseek-recipe wheel is unpacked.
 GATEWAY_DIR="$SCRIPT_DIR/gateway"
 GATEWAY_CACHE="$HOME/.cache/dsv41-gateway"
+# Persistent per-image JIT cache (both ranks) and pre-boot host page-cache drop toggle (1 = honest cold start).
+JIT_CACHE_DIR="${JIT_CACHE_DIR:-$HOME/.cache/dsv41-jit}"
+DROP_HOST_CACHES="${DROP_HOST_CACHES:-1}"
 
 # Container env for BOTH ranks: `docker run -e` below and the worker ssh line.
 # NAME=default; an empty value is not passed (unset in the container). Names
@@ -251,6 +254,7 @@ FORWARD_ENVS=(
   NCCL_LAUNCH_CACHE=
   NCCL_CROSS_NIC=1
   NCCL_IB_MERGE_NICS=
+  DSV41_JIT_CACHE_DIR=/cache/jit/dsv41
 )
 for fwd in "${FORWARD_ENVS[@]}"; do
   fwd_name="${fwd%%=*}"
@@ -469,6 +473,7 @@ resolve_model() {
 }
 
 maybe_drop_caches() {
+  [[ "${DROP_HOST_CACHES:-1}" == "1" ]] || return 0
   if sudo -n true >/dev/null 2>&1; then
     sync
     echo 3 | sudo -n tee /proc/sys/vm/drop_caches >/dev/null
@@ -619,11 +624,24 @@ start_local() {
   local serve_model
   serve_model="$(resolve_model)"
 
+  local img_id jit_host
+  img_id="$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null | sed 's/^sha256://' | cut -c1-12 || true)"
+  img_id="${img_id:-default}"
+  jit_host="${JIT_CACHE_DIR}/${img_id}"
+  mkdir -p "$jit_host"/{triton,vllm,flashinfer,inductor,nv,tilelang,deepgemm,dsv41}
+
   # The model is always a local snapshot path (resolve_model), so the
   # container gets no Hub token and no Hub access.
   local env_args=(
     -e "HF_HOME=$HF_HOME_IN_CONTAINER"
     -e "HF_HUB_OFFLINE=1"
+    -e "TRITON_CACHE_DIR=/cache/jit/triton"
+    -e "VLLM_CACHE_ROOT=/cache/jit/vllm"
+    -e "FLASHINFER_WORKSPACE_BASE=/cache/jit/flashinfer"
+    -e "TORCHINDUCTOR_CACHE_DIR=/cache/jit/inductor"
+    -e "CUDA_CACHE_PATH=/cache/jit/nv"
+    -e "TILELANG_CACHE_DIR=/cache/jit/tilelang"
+    -e "DG_JIT_CACHE_DIR=/cache/jit/deepgemm"
     -e "TORCH_CUDA_ARCH_LIST=12.1a"
     -e "FLASHINFER_CUDA_ARCH_LIST=12.1a"
     -e "FLASHINFER_DISABLE_VERSION_CHECK=1"
@@ -686,7 +704,10 @@ start_local() {
     qos_args+=(--device /dev/cpu_dma_latency)
   fi
 
-  local vol_args=(-v "${HF_CACHE}:${HF_HOME_IN_CONTAINER}")
+  local vol_args=(
+    -v "${HF_CACHE}:${HF_HOME_IN_CONTAINER}"
+    -v "${jit_host}:/cache/jit"
+  )
   if [[ -d "$PATCH_DIR" ]]; then
     vol_args+=(
       -v "${PATCH_DIR}:/opt/dsv41-patch:ro"
@@ -1009,7 +1030,7 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
       SERVED_NAME SKIP_DOWNLOAD SPEC SPEC_CONFIG NUM_SPECULATIVE_TOKENS ENFORCE_EAGER
       COMPILATION_CONFIG MAX_NUM_BATCHED_TOKENS FORCE_UNSAFE_CTX FORCE_UNSAFE_ENGRAM
       FORCE_UNSAFE_QUANT LOAD_FORMAT QUANTIZATION SNAPSHOT_SHA HF_CACHE MODEL EXTRA_ARGS
-      MM_PROCESSOR_CACHE_GB PREFIX_CACHE_RETENTION_INTERVAL API_GATEWAY VLLM_PORT
+      MM_PROCESSOR_CACHE_GB PREFIX_CACHE_RETENTION_INTERVAL API_GATEWAY VLLM_PORT DROP_HOST_CACHES
     )
     worker_env="ROLE=worker ORCHESTRATE=0 DSV41_PATCH_DIR=\$HOME/$WORKER_PATCH_DIR"
     for name in "${worker_config[@]}" "${FORWARD_ENVS[@]%%=*}"; do

@@ -45,6 +45,8 @@ DSV41_DENSE_DG_SMALLM=1 (both replace the same call; this one refuses).
 from __future__ import annotations
 
 import hashlib
+import importlib.machinery
+import importlib.util
 import os
 import sys
 import threading
@@ -53,6 +55,8 @@ from pathlib import Path
 ENV_FLAG = "DSV41_DENSE_GEMV"
 ENV_SHAPES = "DSV41_DENSE_GEMV_SHAPES"
 ENV_DG = "DSV41_DENSE_DG_SMALLM"
+PREBUILT_ROOT = Path("/opt/dsv41-dense-gemv")
+MODULE_PREFIX = "dsv41_dense_gemv_"
 MAX_M = 8
 # Launch as a PDL dependent? Measured (seqbench.py, 8-layer dense chain in one graph):
 # no gain (M=4: 324.7 us/layer with PDL vs 323.9 without), so off.
@@ -260,8 +264,38 @@ def _log(msg: str) -> None:
     print(f"[dense-gemv] rank{_rank()} {msg}", flush=True)
 
 
+def source_tag() -> str:
+    return hashlib.sha1(_KERNEL_SRC.read_bytes()).hexdigest()[:12]
+
+
+def _load_prebuilt(tag: str, prebuilt_root: Path = PREBUILT_ROOT):
+    name = MODULE_PREFIX + tag
+    for so in sorted((prebuilt_root / tag).glob(f"{name}*.so")):
+        loader = importlib.machinery.ExtensionFileLoader(name, str(so))
+        spec = importlib.util.spec_from_file_location(name, str(so), loader=loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+    return None
+
+
+def build(build_dir: Path, name: str, arch: str = "121a", verbose: bool = False):
+    """Compile dense_gemv_kernel.cu into build_dir (torch.utils.cpp_extension)."""
+    from torch.utils.cpp_extension import load
+
+    build_dir.mkdir(parents=True, exist_ok=True)
+    return load(
+        name=name,
+        sources=[str(_KERNEL_SRC)],
+        build_directory=str(build_dir),
+        extra_cflags=["-O3"],
+        extra_cuda_cflags=["-O3", f"-gencode=arch=compute_{arch},code=sm_{arch}"],
+        verbose=verbose,
+    )
+
+
 def _ext():
-    """Build (once per process) and return the kernel extension; raises on failure."""
+    """Load prebuilt extension or build once per process; raises on failure."""
     global _ext_mod, _ext_err
     with _ext_lock:
         if _ext_mod is not None:
@@ -269,20 +303,16 @@ def _ext():
         if _ext_err is not None:
             raise RuntimeError(_ext_err)
         try:
-            from torch.utils.cpp_extension import load
+            import torch  # noqa: F401  (links libtorch)
 
-            src = _KERNEL_SRC.read_bytes()
-            tag = hashlib.sha1(src).hexdigest()[:12]
-            build = Path(f"/tmp/dsv41-dense-gemv-{tag}")
-            build.mkdir(parents=True, exist_ok=True)
-            _ext_mod = load(
-                name=f"dsv41_dense_gemv_{tag}",
-                sources=[str(_KERNEL_SRC)],
-                build_directory=str(build),
-                extra_cflags=["-O3"],
-                extra_cuda_cflags=["-O3", "-gencode=arch=compute_121a,code=sm_121a"],
-                verbose=False,
-            )
+            tag = source_tag()
+            mod = _load_prebuilt(tag)
+            if mod is not None:
+                _ext_mod = mod
+                return _ext_mod
+            jit_root = os.environ.get("DSV41_JIT_CACHE_DIR", "").strip()
+            base = Path(jit_root) / f"dense-gemv-{tag}" if jit_root else Path(f"/tmp/dsv41-dense-gemv-{tag}")
+            _ext_mod = build(base, MODULE_PREFIX + tag)
             return _ext_mod
         except Exception as exc:  # noqa: BLE001
             _ext_err = f"kernel build failed: {exc!r}"[:400]
@@ -653,8 +683,19 @@ def woa_apply(wo_a, x8, xs, weight_scale, z, recipe) -> bool:
 
 
 def main(argv: list[str]) -> int:
+    if len(argv) >= 2 and argv[1] == "--prebuild":
+        import argparse
+
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--prebuild", type=Path, required=True)
+        ap.add_argument("--arch", default="121a")
+        args = ap.parse_args(argv[1:])
+        tag = source_tag()
+        build(args.prebuild / tag, MODULE_PREFIX + tag, arch=args.arch, verbose=True)
+        print(f"dense_gemv prebuilt {args.prebuild / tag}")
+        return 0
     if len(argv) != 2:
-        print("usage: dense_gemv.py VLLM_TREE", file=sys.stderr)
+        print("usage: dense_gemv.py VLLM_TREE | --prebuild DIR [--arch 121a]", file=sys.stderr)
         return 2
     apply(Path(argv[1]))
     return 0
