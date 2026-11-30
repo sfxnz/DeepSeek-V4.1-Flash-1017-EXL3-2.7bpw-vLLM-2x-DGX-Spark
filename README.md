@@ -1,6 +1,6 @@
 # Serve DeepSeek-V4.1-Flash-1017 EXL3 2.7 bpw on 2× DGX Spark
 
-Serve an EXL3 pack of [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) (source commit `1bae0e1088993b9b82de08f59de5be5a34e42170`, MIT) across two NVIDIA DGX Spark (GB10) nodes at tensor-parallel 2 with vLLM. The pack is [sfxnz/DeepSeek-V4.1-Flash-1017-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3) at revision `2.7bpw-mcg-hq`. The image is `dsv41-flash-exl3-sm121:e15-kbits`. The served model name is `deepseek-ai/DeepSeek-V4.1-Flash-1017`.
+Serve an EXL3 pack of [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) (source commit `1bae0e1088993b9b82de08f59de5be5a34e42170`, MIT) across two NVIDIA DGX Spark (GB10) nodes at tensor-parallel 2 with vLLM. The pack is [sfxnz/DeepSeek-V4.1-Flash-1017-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3) at revision `2.7bpw-mcg-hq`. The image is `dsv41-flash-exl3-sm121:e18-perf3`. The served model name is `deepseek-ai/DeepSeek-V4.1-Flash-1017`.
 
 Native MXFP4 and MXFP8 weights are about 510 GB and do not fit 2× Spark UMA. The pack re-encodes only the routed experts (40 layers × 384, source MXFP4) as EXL3 MCG trellis with an integer K in {2, 3, 4} per layer and projection group (GU = gate+up, D = down). The routed mean is exactly 2.70 bpw. K is not uniform: the allocation puts the bits where the measured sensitivity of the official 1017 model is highest. Jointly perturbed, the chosen allocation scores KL_eq 0.050, against 0.088 for uniform 3/2 at 2.67 bpw and 0.137 for uniform 2/2 at 2.0 bpw ([How the pack was made](#how-the-pack-was-made)). The experts are encoded with real activation Hessians. Everything else keeps the source dtypes, the lm_head is MXFP8, and the Engram tables stay on NVMe (`DSV41_ENGRAM_DISK=1`).
 
@@ -54,10 +54,10 @@ On both nodes, from this repo:
 
 ```bash
 docker pull vllm/vllm-openai:deepseekv41-flash-0909@sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58
-docker build -f docker/Dockerfile -t dsv41-flash-exl3-sm121:e16-rows docker
+docker build -f docker/Dockerfile -t dsv41-flash-exl3-sm121:e18-perf3 docker
 ```
 
-If the image `dsv41-flash-exl3-sm121:e16-rows` is already present, skip the pull and the build on that node. A node that already has `dsv41-flash-exl3-sm121:e15-kbits` can layer the rows stage on it instead of a full build: `docker build -f docker/Dockerfile.e16 -t dsv41-flash-exl3-sm121:e16-rows docker` (`e15-kbits` itself is `docker/Dockerfile.e15` layered on `canonical-e14`). `canonical-e14` alone cannot serve the mixed-K pack. `e15-kbits` serves it, but runs decode batches of 9..24 rows (three or four sessions) on the slower exllamav3 `exl3_moe` path.
+If the image `dsv41-flash-exl3-sm121:e18-perf3` is already present, skip the pull and the build on that node. A node that already has `dsv41-flash-exl3-sm121:e16-rows` can layer the perf3 startup and prefill kernel stage on it instead of a full build: `docker build -f docker/Dockerfile.e18 -t dsv41-flash-exl3-sm121:e18-perf3 docker`. (`e16-rows` itself layers `docker/Dockerfile.e16` on `e15-kbits`.) `canonical-e14` alone cannot serve the mixed-K pack. `e15-kbits` serves it, but runs decode batches of 9..24 rows (three or four sessions) on the slower exllamav3 `exl3_moe` path.
 
 Stock `vllm/vllm-openai` wheels do not load `DeepseekV41ForCausalLM`. The image starts from the pinned `deepseekv41-flash-0909` digest and overlays Engram-on-disk plus `vllm-exl3`. The K-bits stage (`docker/patch/widen_p2b_kbits.py`) builds the coop and dataflow MoE kernels at K 2/3/4 with K_gu ≠ K_d, reads `quantization_config.expert_bits` in the plugin, and runs mixed-K prefill on `exl3_moe_kmix`. Packs without `expert_bits` load as before. The rows stage (`docker/patch/widen_p2b_rows.py`) adds the dataflow MoE kernel for 9..24 decode rows, which three or four sessions verify at DSpark k=3 (`DSV41_P2B_WIDE=0` keeps the 8-row contract). The image also prebuilds the tensor-core prefill MoE extension (`docker/patch/moe_prefill_tc.py`, `DSV41_MOE_PREFILL_TC=1`); with edited kernel sources it compiles at first use (~1-2 min per rank). At boot each rank logs one `routed experts K_gu/K_d` line per layer, and the engagement audit checks them against the pack. The image carries a `dsv41.recipe.patches` label. `run.sh` warns, but still boots, when `IMAGE` lacks it.
 
@@ -245,7 +245,7 @@ Encyclopedic text loses the most. Rare-fact recall lives in the routed experts t
 <!-- BEGIN generated defaults from recipe.yaml — edit recipe.yaml and run kit/render.py -->
 | Setting | Value |
 |---|---|
-| Image | `dsv41-flash-exl3-sm121:e16-rows` |
+| Image | `dsv41-flash-exl3-sm121:e18-perf3` |
 | Model | `sfxnz/DeepSeek-V4.1-Flash-1017-EXL3` revision `2.7bpw-mcg-hq` |
 | `--tensor-parallel-size` / `--nnodes` | 2 / 2 |
 | `--max-model-len` | 500000 |
@@ -261,13 +261,14 @@ Encyclopedic text loses the most. Rare-fact recall lives in the routed experts t
 | Speculative | DSpark (`SPEC=dspark`): the verify width follows the running batch size, `NUM_SPECULATIVE_TOKENS_PER_BATCH=1-2:5,3-4:3` (k=5 at 1-2 requests, k=3 at 3-4; the DSpark block is the largest k), with adaptive verify `DSV41_DSPARK_ADAPTIVE=1` (TAU 0.15); `NUM_SPECULATIVE_TOKENS_PER_BATCH=0` gives one k, `NUM_SPECULATIVE_TOKENS=3` |
 | CUDA graphs | `FULL_AND_PIECEWISE`, capture sizes {1} ∪ {s·K} ∪ {s·(k_c+1) : s ≤ c} for the block K and the width k_c at batch size c (`[1,4,5,6,8,10,12,15,16,20]` at `1-2:5,3-4:3`), {1} ∪ {s·k, s·(k+1)} with one k (`[1,3,4,6,8,9,12,16]` at k=3), s and c up to `--max-num-seqs` (`ENFORCE_EAGER=0`, `DSV41_ALLOW_CUDA_GRAPHS=1`) |
 | Engram prefetch / census / gather | `DSV41_ENGRAM_PREFETCH=1` `DSV41_ENGRAM_CENSUS=1` `DSV41_ENGRAM_GATHER_V2=1` |
-| Engram prefill read-ahead | `DSV41_ENGRAM_WILLNEED=1` (gv2 calls with >= 512 rows fadvise their pages before the preadv loop) `DSV41_ENGRAM_PREFILL_AHEAD=1` (the next chunk's rows are read on 8 threads while the current chunk computes, and used only where they match the GPU's hash ids; `_DONTNEED=1` drops the pages a prefill read brought in) |
+| Engram prefill read-ahead | `DSV41_ENGRAM_WILLNEED=1` (gv2 calls with >= 512 rows fadvise their pages before the preadv loop) `DSV41_ENGRAM_PREFILL_AHEAD=1` (the next chunk's rows are read on 8 threads while the current chunk computes, and used only where they match the GPU's hash ids) `DSV41_ENGRAM_PREFILL_DIRECT=1` (512B O_DIRECT + Linux AIO QD=64 + in-block dedup for cold prefill rows, leaving page cache untouched; `0` restores buffered RWF_NOWAIT+DONTNEED) |
 | lm_head | MXFP8 (`DSV41_LMHEAD_MXFP8=1`), needs an lm_head-MXFP8 pack (`2.7bpw-mcg-hq` is one: `tools/build_pack_1017.py` converts source shard 43); self-disarms on a bf16-head pack |
-| Weight-load stream feed | `DSV41_STREAM_FEED=1` |
-| Decode levers | `DSV41_WOA_PREPACK=1` (needs the `dsv41-flash-exl3-sm121:e16-rows` o_proj stage) `DSV41_DSPARK_SPARSE_MARKOV=1` `DSV41_DSPARK_SPARSE_MARKOV_TOPK=1024` |
-| Round-3 kernel bundle | `DSV41_P2B_COOP=2` (coop dataflow MoE kernel, needs the `dsv41-flash-exl3-sm121:e16-rows` build) `DSV41_DENSE_GEMV=1` `DSV41_MHC_DET_SPLITS=16` `DSV41_ENGRAM_NATIVE_STAGE=1` `DSV41_ENGRAM_EARLY_HASH=1` `DSV41_ATTN_T2R_DEDUP=1` `DSV41_SWA_META_FUSED=1` `DSV41_SWA_META_BATCHED=1` `DSV41_MOE_PREP_FUSED=1` `DSV41_CANDIDATE_MASK_BOUNDED=1` `DSV41_INDEXER_WP_GEMV=1` (set one to `0` to turn it off) |
+| Weight-load stream feed | `DSV41_STREAM_FEED=1` `DSV41_ODIRECT_LOAD=1` (double-buffered 128 MiB O_DIRECT safetensors loader with Engram-skip and DSpark/VL shard filter; cuts model load 10.9x) |
+| Decode levers | `DSV41_WOA_PREPACK=1` (needs the `dsv41-flash-exl3-sm121:e18-perf3` o_proj stage) `DSV41_DSPARK_SPARSE_MARKOV=1` `DSV41_DSPARK_SPARSE_MARKOV_TOPK=1024` |
+| Round-3 kernel bundle | `DSV41_P2B_COOP=2` (coop dataflow MoE kernel, needs the `dsv41-flash-exl3-sm121:e18-perf3` build) `DSV41_DENSE_GEMV=1` `DSV41_MHC_DET_SPLITS=16` `DSV41_ENGRAM_NATIVE_STAGE=1` `DSV41_ENGRAM_EARLY_HASH=1` `DSV41_ATTN_T2R_DEDUP=1` `DSV41_SWA_META_FUSED=1` `DSV41_SWA_META_BATCHED=1` `DSV41_MOE_PREP_FUSED=1` `DSV41_CANDIDATE_MASK_BOUNDED=1` `DSV41_INDEXER_WP_GEMV=1` (set one to `0` to turn it off) |
 | KP add-ons (round 35, on since perf2) | `DSV41_PM_QOS_US=20` (a CPU wake-up latency request through `/dev/cpu_dma_latency`, host-wide while the serve runs) `DSV41_ENGRAM_WKV_TP=1` (Engram wkv column-parallel, half the rows per rank) `DSV41_MHC_DET_OVERLAP=1` (det mHC prenorm GEMM + sinkhorn under the next all-reduce); `0` turns one off |
-| Prefill MoE | `DSV41_MOE_PREFILL_TC=1` (tensor-core EXL3 routed-MoE kernel for calls of >= 9 rows, prebuilt in `dsv41-flash-exl3-sm121:e16-rows`; self-checked and verified against the stock path at boot; `0` = stock `exl3_moe` / fat path) |
+| Prefill MoE | `DSV41_MOE_PREFILL_TC=1` (tensor-core EXL3 routed-MoE kernel with 2-CTA/SM cooperative gu_kernel and L2-slab pre-rotation for calls of >= 9 rows, prebuilt in `dsv41-flash-exl3-sm121:e18-perf3`; self-checked and verified against the stock path at boot; `0` = stock `exl3_moe` / fat path) |
+| Prefill mHC fusion | `DSV41_MHC_PREFILL_FUSED=1` (bit-exact fused mhc_post + layer_input RMSNorm + Sinkhorn coef for eager prefill T >= 25, prebuilt in `dsv41-flash-exl3-sm121:e18-perf3`; self-checked bitwise at boot; `0` = stock TileLang) |
 | Decoder replay (CED prefill skip) | `DSV41_DECODER_REPLAY_ROWS=2670`: in eager prefill steps layer 20 writes its KV for every row and layers 20-39 run on kept rows only: W >= 2414 keeps each prompt's last W rows (exact), 128 keeps each chunk's last 128 rows (the upstream/DeepSeek approximation), 0 is off; SWA blocks of skipped rows stay out of the prefix cache, so a later prompt reuses a trimmed prompt's KV only if it diverges no earlier than 64 tokens before the prompt's last 128-token boundary (with the prefix-end fallback), or at a shared-prefix junction: the second request sharing a system prompt keeps up to 2542 more decoder rows ending there and the third hits it, as with stock e15 |
 | Prefix-end fallback | `DSV41_PREFIX_END_FALLBACK=1`: SWA groups also keep the prefix-cache tail one 128-token hit unit below each prompt end (and shared-prefix junction), so every resend or follow-up that diverges at the prompt end hits within 192 tokens; e15 alone misses for about half of all prompt lengths (0 = stock) |
 | Prefix reply retention | `DSV41_PREFIX_REPLY_RETAIN=1`: SWA blocks filled during decode enter the prefix cache as they fill, so a follow-up that repeats the assistant reply verbatim hits within 192 tokens of the shared end instead of prefilling the reply again (0 = stock) |
@@ -316,13 +317,13 @@ Boot FINAL (2026-10-20, both nodes, `SKIP_DOWNLOAD=1 AUDIT=strict ./run.sh` from
 <!-- BEGIN generated measured from recipe.yaml — edit recipe.yaml and run kit/render.py -->
 | Phase | Concurrency | Decode tok/s (median per stream) | Aggregate tok/s | TTFT p50 |
 |---|---|---:|---:|---:|
-| prose | 1 | 51.3 | 51.3 | 0.20 s |
+| prose | 1 | 51.7 | 51.7 | 0.16 s |
 | prose | 2 | 38.5 | 74.6 | 0.21 s |
-| structured | 1 | 103.6 | 103.6 | 0.18 s |
+| structured | 1 | 104.3 | 104.3 | 0.16 s |
 | structured | 2 | 91.7 | 183.4 | 0.20 s |
-| prose_distinct | 4 | 27.1 | 96.4 | 0.30 s |
-| structured_distinct | 4 | 50.7 | 201.1 | 0.38 s |
-| lail_prose | 1 | 40.5 | 40.5 | 0.25 s |
+| prose_distinct | 4 | 26.6 | 100.9 | 0.30 s |
+| structured_distinct | 4 | 50.1 | 200.5 | 0.38 s |
+| lail_prose | 1 | 40.0 | 40.0 | 0.25 s |
 <!-- END generated measured -->
 
 ## How the pack was made
@@ -419,6 +420,19 @@ python3 tools/build_pack_1017.py assemble --node spark1 --out <out dir> \
 
 spark2 needs the same snapshot: copy spark1's built shards to `<out dir>/shards/` on spark2 and run the same `assemble --node spark2 --state-host spark1` there (it hard-links spark2's own source copy), or copy the snapshot directory. Then `./run.sh`. `--hessian-mode identity` is the uncalibrated fallback (H = I, no Hessians needed). The release pack used `real`. Pick K from a measured allocation only (`--alloc`).
 
-## License
+## Licenses and credits
 
-MIT for the scripts. Model weights are MIT from DeepSeek. `vllm-exl3` is AGPL-3.0.
+See [NOTICE](NOTICE) for full third-party attribution and upstream license notices.
+
+| Component | Source / Pin | License |
+|---|---|---|
+| Recipe scripts, patches, harnesses | This repository (`LICENSE`) | MIT |
+| Source model weights | [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) @ `1bae0e1088993b9b82de08f59de5be5a34e42170` | MIT |
+| EXL3 2.70 bpw weight pack | [sfxnz/DeepSeek-V4.1-Flash-1017-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3) @ `2.7bpw-mcg-hq` | MIT |
+| Base container & vLLM backports | `vllm/vllm-openai:deepseekv41-flash-0909` (`sha256:d84a1232...`); [vllm-project/vllm](https://github.com/vllm-project/vllm) PR #60996, v0.32rc1, CED replay | Apache-2.0 (vLLM) + NVIDIA CUDA EULA |
+| `vllm-exl3` plugin & p2b kernels | [vcruz305/vllm-exl3](https://github.com/vcruz305/vllm-exl3) @ `d3cfd394920360d69f820d2dc96f8292a9e10283` | AGPL-3.0-only (network-serving source obligation applies to patched builds) |
+| `exllamav3` kernels & headers | [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3) @ `5be886578ec80324c2c715269387be2058724b6e` | MIT (Copyright (c) 2025 Turboderp) |
+| `deepseek-recipe` API gateway wheel | [deepseek-ai/deepseek-recipe](https://github.com/deepseek-ai/deepseek-recipe) `0.2.0` (`sha256:7c31fa6e...`) | MIT |
+| Vendored eval suites | GSM8K (OpenAI), MMLU (Hendrycks et al.), Project Gutenberg (`tests/quality/README.md`) | MIT / Public Domain |
+
+Community inspirations credited in `NOTICE`: MiaAI-Lab (post-load shard page-cache drop and prefix-cache retention interval observations on GB10 UMA) and Tech2Wild / Kai (disk-backed Engram safetensors read pattern).
