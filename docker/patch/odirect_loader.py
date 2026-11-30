@@ -1,8 +1,8 @@
 """O_DIRECT double-buffered safetensors shard loader + DSpark/target shard index filtering.
 
 Eliminates Linux buffered-I/O page-cache contention (648 MB/s + 5.5 GiB swap-out on spark1)
-by reading non-Engram shards sequentially via O_DIRECT pread(2) into two reusable 64 MiB
-page-aligned anonymous mmap buffers (128 MiB fixed UMA footprint, 0 bytes Linux page cache),
+by reading non-Engram shards sequentially via O_DIRECT pread(2) into two reusable 128 MiB
+page-aligned anonymous mmap buffers (256 MiB fixed UMA footprint, 0 bytes Linux page cache),
 overlapped with GPU weight copies on a 1-thread I/O worker.
 
 Also filters safetensors shards via model.safetensors.index.json:
@@ -10,8 +10,8 @@ Also filters safetensors shards via model.safetensors.index.json:
 - DeepseekV41ForCausalLM skips shards containing ONLY `mtp.*` (dropped by vl_model mapper).
 
 Engram shards (containing `.engram.embed.weight` / `.engram.embed.scale`) and shards with
-single tensors > 64 MiB (e.g. embed.weight 1.32 GB) or unsupported filesystems fall back
-transparently to stock safe_open.
+single tensors > 128 MiB (e.g. embed.weight 1.32 GB, lm_head.weight 341 MB) or unsupported
+filesystems fall back transparently to stock safe_open.
 
 Env: DSV41_ODIRECT_LOAD=1 (default on in run.sh; 0 = stock iterator).
 """
@@ -261,10 +261,6 @@ def iter_shard_odirect(
             raise _ODirectUnsupported(f"O_DIRECT pread failed: {exc}") from exc
 
         next_fut = None
-        if len(chunks) > 1:
-            w1_start, w1_end, _ = chunks[1]
-            next_fut = pool.submit(_read_chunk, 1, w1_start, w1_end)
-
         try:
             for idx, (w_start, _w_end, c_ents) in enumerate(chunks):
                 slot = idx & 1
