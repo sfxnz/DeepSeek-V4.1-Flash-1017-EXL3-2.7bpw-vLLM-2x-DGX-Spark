@@ -45,9 +45,6 @@ from corpus import (build_doc, char_ratio, make_tokenizer,  # noqa: E402
                     novel_segments, trim_to_tokens)
 
 CHAT_KWARGS = {"thinking": False, "reasoning_effort": "low"}
-# Above this pp tok/s the run was served from the prefix cache, not the
-# kernels (measured cold prefill tops out far lower). Retry with a fresh doc.
-PP_CACHE_LIMIT = 3000
 
 
 def stream_once(url, model, prompt, max_tokens, timeout):
@@ -88,10 +85,12 @@ def stream_once(url, model, prompt, max_tokens, timeout):
     t1 = time.perf_counter()
     if first is None:
         raise RuntimeError("no content token in stream")
+    details = usage.get("prompt_tokens_details") or {}
     return {
         "ttft_s": first - t0,
         "wall_s": t1 - t0,
         "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+        "cached_tokens": int(details.get("cached_tokens") or 0),
         "completion_tokens": int(usage.get("completion_tokens") or 0),
         "decode_s": t1 - first,
     }
@@ -138,10 +137,10 @@ def main() -> int:
                     res = stream_once(args.url, args.model, doc, 1, args.timeout)
                     rate = res["prompt_tokens"] / res["ttft_s"]
                     for attempt in range(3):
-                        if rate <= PP_CACHE_LIMIT or res["prompt_tokens"] < ntok - 64:
+                        if res["cached_tokens"] == 0 or res["prompt_tokens"] < ntok - 64:
                             break
-                        print(f"  cache-hit suspected (rate={rate:.0f}); "
-                              f"fresh doc, attempt {attempt+2}", flush=True)
+                        print(f"  prefix cache hit ({res['cached_tokens']} cached tokens, "
+                              f"rate={rate:.0f}); fresh doc, attempt {attempt+2}", flush=True)
                         seed += 1
                         doc, ntok = fresh_doc(ctx, ratios[novel], tok, seed,
                                               novel)
