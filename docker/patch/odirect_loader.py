@@ -173,7 +173,11 @@ def _plan_chunks(
     file_size: int,
     win_size: int = WIN_SIZE,
 ) -> list[tuple[int, int, list[tuple[str, str, list[int], int, int]]]]:
-    """Group sorted entries into sequential 4096-aligned read windows <= win_size."""
+    """Group sorted entries into sequential 4096-aligned read windows <= win_size.
+
+    Single tensors larger than win_size (e.g. embed.weight 1.32 GB, lm_head.weight 662 MB)
+    get their own dedicated O_DIRECT chunk instead of falling back to buffered safe_open.
+    """
     chunks: list[tuple[int, int, list[tuple[str, str, list[int], int, int]]]] = []
     cur: list[tuple[str, str, list[int], int, int]] = []
     win_start = 0
@@ -185,7 +189,11 @@ def _plan_chunks(
         t_start_al = (f_start // ALIGN) * ALIGN
         t_end_al = min(((f_end + ALIGN - 1) // ALIGN) * ALIGN, eof_aligned)
         if t_end_al - t_start_al > win_size:
-            raise _ODirectUnsupported(f"tensor {ent[0]} ({f_end - f_start} B) exceeds window {win_size}")
+            if cur:
+                chunks.append((win_start, win_end, cur))
+                cur = []
+            chunks.append((t_start_al, t_end_al, [ent]))
+            continue
         if not cur:
             win_start, win_end = t_start_al, t_end_al
             cur.append(ent)
@@ -214,9 +222,7 @@ def iter_shard_odirect(
     win_size: int = WIN_SIZE,
 ):
     """Yield (name, torch.Tensor) from one safetensors shard via double-buffered O_DIRECT."""
-    data_base, has_engram, entries = parse_safetensors_header(st_file)
-    if has_engram and engram_disk:
-        raise _ODirectUnsupported("engram shard uses safe_open")
+    data_base, _has_engram, entries = parse_safetensors_header(st_file)
 
     import torch
 
@@ -252,43 +258,81 @@ def iter_shard_odirect(
         def _read_chunk(slot: int, w_start: int, w_end: int) -> int:
             return _pread_all(fd, buf_addrs[slot], w_end - w_start, w_start, file_size)
 
+        def _is_big(w_start: int, w_end: int) -> bool:
+            return (w_end - w_start) > win_size
+
+        def _read_big(w_start: int, w_end: int) -> mmap.mmap:
+            sz = ((w_end - w_start + ALIGN - 1) // ALIGN) * ALIGN
+            bm = mmap.mmap(-1, sz)
+            addr = ctypes.addressof(ctypes.c_char.from_buffer(bm))
+            _pread_all(fd, addr, w_end - w_start, w_start, file_size)
+            return bm
+
         # Read chunk 0 synchronously first so EINVAL (unsupported FS) triggers clean fallback
         # before any tensor is yielded from this shard.
-        w0_start, w0_end, c0_ents = chunks[0]
+        w0_start, w0_end, _ = chunks[0]
+        cur_big: mmap.mmap | None = None
         try:
-            _read_chunk(0, w0_start, w0_end)
+            if _is_big(w0_start, w0_end):
+                cur_big = _read_big(w0_start, w0_end)
+            else:
+                _read_chunk(0, w0_start, w0_end)
         except OSError as exc:
+            if cur_big is not None:
+                cur_big.close()
             raise _ODirectUnsupported(f"O_DIRECT pread failed: {exc}") from exc
 
         next_fut = None
         try:
-            for idx, (w_start, _w_end, c_ents) in enumerate(chunks):
+            for idx, (w_start, w_end, c_ents) in enumerate(chunks):
                 slot = idx & 1
                 if idx > 0:
                     assert next_fut is not None
-                    next_fut.result()
+                    res = next_fut.result()
                     next_fut = None
+                    if isinstance(res, mmap.mmap):
+                        cur_big = res
                 if idx + 1 < len(chunks):
                     wn_start, wn_end, _ = chunks[idx + 1]
-                    next_fut = pool.submit(_read_chunk, (idx + 1) & 1, wn_start, wn_end)
-
-                buf = bufs[slot]
-                for name, dt_str, shape, start, end in c_ents:
-                    torch_dt = dtype_map[dt_str]
-                    nbytes = end - start
-                    if nbytes == 0:
-                        t = torch.empty(shape, dtype=torch_dt)
+                    if _is_big(wn_start, wn_end):
+                        next_fut = pool.submit(_read_big, wn_start, wn_end)
                     else:
-                        off = (data_base + start) - w_start
-                        t = torch.frombuffer(buf, dtype=torch.uint8, count=nbytes, offset=off).view(torch_dt).reshape(shape)
-                        if not name.startswith(STREAMED_PREFIXES):
-                            t = t.clone()
-                    yield name, t
+                        next_fut = pool.submit(_read_chunk, (idx + 1) & 1, wn_start, wn_end)
+
+                is_big_cur = _is_big(w_start, w_end)
+                buf = cur_big if is_big_cur else bufs[slot]
+                try:
+                    for name, dt_str, shape, start, end in c_ents:
+                        torch_dt = dtype_map[dt_str]
+                        nbytes = end - start
+                        if nbytes == 0:
+                            t = torch.empty(shape, dtype=torch_dt)
+                        else:
+                            off = (data_base + start) - w_start
+                            t = torch.frombuffer(buf, dtype=torch.uint8, count=nbytes, offset=off).view(torch_dt).reshape(shape)
+                            if not name.startswith(STREAMED_PREFIXES):
+                                t = t.clone()
+                        yield name, t
+                        del t
+                finally:
+                    if is_big_cur and cur_big is not None:
+                        try:
+                            cur_big.close()
+                        except BufferError:
+                            pass
+                        cur_big = None
         finally:
             if next_fut is not None:
                 try:
-                    next_fut.result()
+                    res = next_fut.result()
+                    if isinstance(res, mmap.mmap):
+                        res.close()
                 except Exception:
+                    pass
+            if cur_big is not None:
+                try:
+                    cur_big.close()
+                except BufferError:
                     pass
     finally:
         os.close(fd)

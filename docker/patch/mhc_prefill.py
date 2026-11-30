@@ -34,7 +34,16 @@ LOG_ENGAGED = "dsv41: mhc prefill fused self-check bit-exact"
 LOG_DISARMED = "dsv41: mhc prefill fused DISABLED ->"
 
 _LOCK = threading.Lock()
-_STATE = {"armed": True, "checked": False, "mod": None, "fn_post_li": None, "fn_coef": None}
+_STATE = {
+    "armed": True,
+    "checked": False,
+    "checked_standalone": False,
+    "mod": None,
+    "fn_post_li": None,
+    "fn_coef": None,
+    "fn_post_only": None,
+    "fn_li_only": None,
+}
 
 
 def enabled(env=None) -> bool:
@@ -65,7 +74,12 @@ def _disarm(reason: str) -> None:
 def _load_kernels():
     with _LOCK:
         if _STATE["fn_post_li"] is not None:
-            return _STATE["fn_post_li"], _STATE["fn_coef"]
+            return (
+                _STATE["fn_post_li"],
+                _STATE["fn_coef"],
+                _STATE["fn_post_only"],
+                _STATE["fn_li_only"],
+            )
         from cuda.bindings import driver as cu
         import mhc_det_rt
 
@@ -87,12 +101,22 @@ def _load_kernels():
                 mhc_det_rt._ok(cu.cuModuleGetFunction(handle, b"mhc_prefill_coef"), "get mhc_prefill_coef"),
                 "mhc_prefill_coef",
             )
+            fn_post_only = mhc_det_rt.Function(
+                mhc_det_rt._ok(cu.cuModuleGetFunction(handle, b"mhc_prefill_post_only"), "get mhc_prefill_post_only"),
+                "mhc_prefill_post_only",
+            )
+            fn_li_only = mhc_det_rt.Function(
+                mhc_det_rt._ok(cu.cuModuleGetFunction(handle, b"mhc_prefill_li_only"), "get mhc_prefill_li_only"),
+                "mhc_prefill_li_only",
+            )
             _STATE["mod"] = handle
         else:
             src = CU_PATH.read_text()
             mod = mhc_det_rt.Module(src, "mhc_prefill.cu", arch=arch)
             fn_post_li = mod.function("mhc_prefill_post_li")
             fn_coef = mod.function("mhc_prefill_coef")
+            fn_post_only = mod.function("mhc_prefill_post_only")
+            fn_li_only = mod.function("mhc_prefill_li_only")
             _STATE["mod"] = mod
             jit_dir = (os.environ.get("DSV41_JIT_CACHE_DIR", "") or "").strip()
             if jit_dir:
@@ -106,7 +130,9 @@ def _load_kernels():
                     pass
         _STATE["fn_post_li"] = fn_post_li
         _STATE["fn_coef"] = fn_coef
-        return fn_post_li, fn_coef
+        _STATE["fn_post_only"] = fn_post_only
+        _STATE["fn_li_only"] = fn_li_only
+        return fn_post_li, fn_coef, fn_post_only, fn_li_only
 
 
 def prebuild_cubin(out_dir: Path, arch: str = "sm_121a") -> Path:
@@ -160,7 +186,7 @@ def _run_fused(x, residual, post_mix, res_mix, pre_mix, fn, hc_scale, hc_base,
     from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
     from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
 
-    fn_post_li, fn_coef = _load_kernels()
+    fn_post_li, fn_coef, _, _ = _load_kernels()
     x_c = x.contiguous()
     res_c = residual.contiguous()
     post_c = post_mix.contiguous()
@@ -270,13 +296,143 @@ def _fused_or_stock(x, residual, post_mix, res_mix, pre_mix, fn, hc_scale, hc_ba
     return res, p, c, li, nxt
 
 
+def _run_post_only(x, residual, post_mix, res_mix):
+    import torch
+
+    _, _, fn_post_only, _ = _load_kernels()
+    x_c = x.contiguous()
+    res_c = residual.contiguous()
+    post_c = post_mix.contiguous()
+    comb_c = res_mix.contiguous()
+    t = res_c.shape[0]
+    resid_out = torch.empty_like(res_c)
+    fn_post_only.launch(
+        (t,), (256,), 0,
+        [(comb_c.data_ptr(), ctypes.c_void_p), (post_c.data_ptr(), ctypes.c_void_p),
+         (res_c.data_ptr(), ctypes.c_void_p), (x_c.data_ptr(), ctypes.c_void_p),
+         (resid_out.data_ptr(), ctypes.c_void_p)],
+        pdl=False,
+    )
+    return resid_out
+
+
+def _run_pre_only(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
+                  hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters,
+                  pre_mix=None, norm_weight=None, norm_eps=1e-6):
+    import torch
+    from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
+    from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
+
+    _, fn_coef, _, fn_li_only = _load_kernels()
+    res_c = residual.contiguous()
+    pre_c = pre_mix.contiguous() if pre_mix is not None else None
+    nw_c = norm_weight.contiguous()
+
+    t, hc, h = res_c.shape
+    dev = res_c.device
+    layer_input = torch.empty(t, h, dtype=torch.bfloat16, device=dev)
+    fn_li_only.launch(
+        (t,), (256,), 0,
+        [(res_c.data_ptr(), ctypes.c_void_p),
+         (pre_c.data_ptr() if pre_c is not None else 0, ctypes.c_void_p),
+         (nw_c.data_ptr(), ctypes.c_void_p), (layer_input.data_ptr(), ctypes.c_void_p),
+         (float(norm_eps), ctypes.c_float)],
+        pdl=False,
+    )
+
+    input_size = hc * h
+    n_splits = compute_mhc_pre_num_splits(input_size, t)
+    mixes = torch.empty(n_splits, t, 24, dtype=torch.float32, device=dev)
+    sqrsum = torch.empty(n_splits, t, dtype=torch.float32, device=dev)
+    tf32_hc_prenorm_gemm(res_c.view(t, input_size), fn, mixes, sqrsum, n_splits)
+
+    next_pre = torch.empty(t, hc, dtype=torch.float32, device=dev)
+    post = torch.empty_like(next_pre)
+    comb = torch.empty(t, hc * hc, dtype=torch.float32, device=dev)
+    fn_coef.launch(
+        (t,), (32,), 0,
+        [(mixes.data_ptr(), ctypes.c_void_p), (sqrsum.data_ptr(), ctypes.c_void_p),
+         (hc_scale.contiguous().data_ptr(), ctypes.c_void_p),
+         (hc_base.contiguous().data_ptr(), ctypes.c_void_p),
+         (post.data_ptr(), ctypes.c_void_p), (comb.data_ptr(), ctypes.c_void_p),
+         (next_pre.data_ptr(), ctypes.c_void_p), (t, ctypes.c_int), (n_splits, ctypes.c_int),
+         (float(input_size), ctypes.c_float), (float(rms_eps), ctypes.c_float),
+         (float(hc_pre_eps), ctypes.c_float), (float(hc_sinkhorn_eps), ctypes.c_float),
+         (float(hc_post_alpha), ctypes.c_float), (int(sinkhorn_iters), ctypes.c_int)],
+        pdl=False,
+    )
+    return post.unsqueeze(-1), comb.view(t, hc, hc), layer_input, next_pre
+
+
 def install() -> str:
+    import torch
     import vllm.models.deepseek_v4_1.nvidia.model as mdl
 
     cls = mdl.DeepseekV4DecoderLayer
     orig = cls.forward
     if getattr(orig, "_dsv41_mhc_prefill_fused", False):
         return "already installed"
+
+    orig_post_tl = mdl.mhc_post_tilelang
+    orig_pre_tl = mdl.mhc_pre_delayed_tilelang
+
+    def _wrapped_post_tl(x, residual, post_mix, res_mix):
+        if (
+            _STATE["armed"]
+            and residual is not None
+            and residual.ndim == 3
+            and x.ndim == 2
+            and residual.shape[0] >= MIN_T
+            and residual.shape[1] == HC_MULT
+            and residual.shape[2] == NORM_H
+            and x.shape == (residual.shape[0], NORM_H)
+            and residual.dtype == torch.bfloat16
+            and x.dtype == torch.bfloat16
+            and residual.is_cuda
+            and x.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            try:
+                return _run_post_only(x, residual, post_mix, res_mix)
+            except Exception as exc:  # noqa: BLE001
+                _disarm(repr(exc))
+        return orig_post_tl(x, residual, post_mix, res_mix)
+
+    def _wrapped_pre_tl(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
+                        hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
+                        pre_mix=None, x=None, norm_weight=None, norm_eps=1e-6):
+        if (
+            _STATE["armed"]
+            and residual is not None
+            and x is None
+            and norm_weight is not None
+            and residual.ndim == 3
+            and residual.shape[0] >= MIN_T
+            and residual.shape[1] == HC_MULT
+            and residual.shape[2] == NORM_H
+            and residual.dtype == torch.bfloat16
+            and norm_weight.dtype == torch.bfloat16
+            and residual.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            try:
+                from vllm.utils.deep_gemm import is_deep_gemm_supported
+                if is_deep_gemm_supported():
+                    return _run_pre_only(
+                        residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
+                        hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
+                        pre_mix=pre_mix, norm_weight=norm_weight, norm_eps=norm_eps,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                _disarm(repr(exc))
+        return orig_pre_tl(
+            residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
+            hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
+            pre_mix=pre_mix, x=x, norm_weight=norm_weight, norm_eps=norm_eps,
+        )
+
+    mdl.mhc_post_tilelang = _wrapped_post_tl
+    mdl.mhc_pre_delayed_tilelang = _wrapped_pre_tl
 
     def _wrapped_forward(
         self,
@@ -320,7 +476,7 @@ def install() -> str:
                 self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base,
                 self.rms_norm_eps, self.hc_eps, self.hc_eps, self.hc_post_alpha,
                 self.hc_sinkhorn_iters, self.attn_norm.weight, self.attn_norm.variance_epsilon,
-                mdl.mhc_post_tilelang, mdl.mhc_pre_delayed_tilelang,
+                orig_post_tl, orig_pre_tl,
             )
 
         x = self.attn(positions, x, None)
@@ -330,11 +486,11 @@ def install() -> str:
             self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base,
             self.rms_norm_eps, self.hc_eps, self.hc_eps, self.hc_post_alpha,
             self.hc_sinkhorn_iters, self.ffn_norm.weight, self.ffn_norm.variance_epsilon,
-            mdl.mhc_post_tilelang, mdl.mhc_pre_delayed_tilelang,
+            orig_post_tl, orig_pre_tl,
         )
         x = self.ffn(x, input_ids)
         return x, residual, post_mix, res_mix, ffn_pre
 
     _wrapped_forward._dsv41_mhc_prefill_fused = True
     cls.forward = _wrapped_forward
-    return f"DeepseekV4DecoderLayer.forward wrapped (min_t={MIN_T}, tag={source_tag()})"
+    return f"DeepseekV4DecoderLayer.forward + standalone mhc wrapped (min_t={MIN_T}, tag={source_tag()})"
