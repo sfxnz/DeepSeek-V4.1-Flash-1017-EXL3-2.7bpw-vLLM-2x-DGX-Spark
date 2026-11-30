@@ -27,6 +27,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <cooperative_groups.h>
 #include <stdint.h>
 
 #include "util.cuh"            // half4, half2_uint32, half_uint16
@@ -36,8 +37,9 @@
 namespace dsv41_tc {
 
 constexpr int kThreads = 256;          // 8 warps
-constexpr int kMt1 = 64;               // gate/up rows per unit
+constexpr int kMt1 = 64;               // gate/up rows per unit (2 CTAs per SM)
 constexpr int kMt2 = 64;               // down rows per unit (2 CTAs per SM)
+constexpr int kSlabItems = 16;         // items rotated per L2-resident slab (16 x 1.28 MiB = 20 MiB)
 constexpr int kRowsW2 = kMt2 / 8;      // down epilogue rows per warp
 constexpr int kKb = 128;               // k-block: one Hadamard block of the input dim
 constexpr int kCpitch = 136;           // fp32 epilogue tile row pitch (floats; conflict-free float2 stores)
@@ -51,17 +53,20 @@ constexpr int kCtrlTicket1 = 2;
 constexpr int kCtrlTicket2 = 3;
 constexpr int kCtrlInts = 4;
 
-// Shared memory (bytes). gu: A [2 buf][2 proj][64 rows][256 B] + B [2 stages][2 mat][4 k16][16 tiles][32 K]
-// + s_tok + s_unit. dn: A2 [2 stages][128 rows][256 B] + B [2 stages][8 k16][8 tiles][32 K] + s_tok + s_w + s_unit.
-constexpr int kGuA = 2 * 2 * kMt1 * 256;
+// Shared memory (bytes).
+// gu (2 CTAs/SM, NB=1 = 128 cols): A [2 stages][2 proj][64 rows][64 halves = 128 B] = 32 KiB
+// + B [2 stages][2 mat][4 k16][8 tiles][32 K] + s_unit.
+// Epilogue reuses smem in two 32-row halves: 2 * 32 * 136 * 4 = 34,816 B <= kGuA + 2 * gu_stage_bytes(2).
+// dn (2 CTAs/SM): A2 [2 stages][64 rows][256 B] + B [2 stages][8 k16][8 tiles][32 K] + s_tok + s_w + s_unit.
+constexpr int kGuA = 2 * 2 * kMt1 * 128;
 constexpr int kDnA = 2 * kMt2 * 256;
-__host__ __device__ constexpr int gu_stage_bytes(int kg) { return 2 * 4 * 16 * 32 * kg; }
+__host__ __device__ constexpr int gu_stage_bytes(int kg) { return 2 * 4 * 8 * 32 * kg; }
 __host__ __device__ constexpr int dn_stage_bytes(int kd) { return 8 * 8 * 32 * kd; }
-__host__ __device__ constexpr int gu_smem_bytes(int kg) { return kGuA + 2 * gu_stage_bytes(kg) + kMt1 * 4 + 16; }
+__host__ __device__ constexpr int gu_smem_bytes(int kg) { return kGuA + 2 * gu_stage_bytes(kg) + 16; }
 __host__ __device__ constexpr int dn_smem_bytes(int kd) { return kDnA + 2 * dn_stage_bytes(kd) + kMt2 * 4 + kMt2 * 2 + 16; }
-static_assert(2 * kMt1 * kCpitch * 4 <= kGuA + 2 * gu_stage_bytes(2), "gu epilogue tile must fit below s_tok");
+static_assert(2 * (kMt1 / 2) * kCpitch * 4 <= kGuA + 2 * gu_stage_bytes(2), "gu half-epilogue tile must fit below s_unit");
 static_assert(kMt2 * kCpitch * 4 <= kDnA + 2 * dn_stage_bytes(2), "dn epilogue tile must fit below s_tok");
-static_assert(gu_smem_bytes(4) <= 101376 && dn_smem_bytes(4) <= 101376, "sm_12x: 99 KiB dynamic smem per block");
+static_assert(gu_smem_bytes(4) <= 50176 && dn_smem_bytes(4) <= 50176, "sm_12x: 2 CTAs/SM smem budget (<= 49 KiB/CTA)");
 
 // Per-expert pointer tables (vllm_exl3's layer._exl3_ptrs, int64 data_ptr per local expert).
 struct Tables {
@@ -78,6 +83,8 @@ struct Tables {
 
 // Row-major [rows][128 halves] tile, 16-byte chunks XOR-swizzled by row so ldmatrix is conflict-free.
 __device__ __forceinline__ int a_off(int r, int chunk) { return r * 256 + ((chunk ^ (r & 7)) << 4); }
+// Row-major [rows][64 halves] half-k-block tile, 16-byte chunks XOR-swizzled by row for conflict-free ldmatrix.
+__device__ __forceinline__ int a_off_hk(int r, int chunk) { return r * 128 + ((chunk ^ (r & 7)) << 4); }
 
 // The 5 cross-lane butterfly stages of ExLlamaV3's shuffle_had_f4x32 / shuffle_had_f2x32 (lane l holds
 // elements 4l..4l+3). There a lane whose stage bit is set flips the sign bit of its own value and adds
@@ -260,213 +267,138 @@ __global__ void __launch_bounds__(1024) worklist_kernel(const int64_t* __restric
 }
 
 // ----------------------------------------------------------------------------------------------- gate/up
-// One unit: rows [row0, row0 + nrows) of the sorted list (expert e), intermediate columns
-// [col0, col0 + 128 * NB) of gate and of up. Warp w owns 16-column strips w and w + 8 (NB = 2).
-template <int KG, int NB, bool BF16>
-__device__ __forceinline__ void gu_unit(const void* __restrict__ x, int hidden, int inter, const Tables& tb,
-                                        half* __restrict__ a2, float limit, char* smem, const int* s_tok,
-                                        int e, int row0, int nrows, int col0)
+// Cooperative 2-CTAs/SM gate/up kernel: processes items in L2-resident slabs of kSlabItems (16 items = 20 MiB).
+// Phase A rotates each slab item's x once (instead of 5x across column units) into x_rot [slot][2][64][hidden].
+// Phase B runs NB=1 (128-col) double-buffered half-k-block units at 2 CTAs/SM (<= 128 regs, <= 49 KiB smem).
+template <int KG>
+__device__ __forceinline__ void gu_unit_nb1(const half* __restrict__ x_rot_slot, int hidden, int inter,
+                                            const Tables& tb, half* __restrict__ a2, float limit, char* smem,
+                                            int e, int row0, int nrows, int col0)
 {
     constexpr int kTileB = 32 * KG;              // bytes of one 16x16 trellis tile
-    constexpr int kRowB = 16 * kTileB;           // smem bytes per (matrix, k16) row of tiles
+    constexpr int kRowB = 8 * kTileB;            // smem bytes per (matrix, k16) row of 8 tiles (128 cols)
     constexpr int kStageB = 8 * kRowB;           // 2 matrices x 4 k16 rows
-    constexpr int kTilesN = 8 * NB;              // tiles loaded per (matrix, k16) row
-    constexpr int kChunksRow = kTilesN * kTileB / 16;
-    constexpr int kChunks = 8 * kChunksRow;
+    constexpr int kChunksRow = kRowB / 16;       // 16-byte chunks per (matrix, k16) row
+    constexpr int kChunksB = 8 * kChunksRow;
+    constexpr int kStageA = 2 * kMt1 * 128;      // 2 proj x 64 rows x 64 halves (16 KiB)
     static_assert(kStageB == gu_stage_bytes(KG), "stage layout");
 
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    const int kblocks = hidden / kKb;
+    const int hkblocks = hidden >> 6;            // 64-element half-k-blocks (hidden / 64)
     const int n16 = inter >> 4;
-    const int mblocks = (nrows + 15) >> 4;
+    const int mblocks = __shfl_sync(0xffffffffu, (nrows + 15) >> 4, 0);
     const uint16_t* __restrict__ wg = tb.gate_trellis[e];
     const uint16_t* __restrict__ wu = tb.up_trellis[e];
-    const half* __restrict__ suh_g = tb.gate_suh[e];
-    const half* __restrict__ suh_u = tb.up_suh[e];
     char* sA = smem;
     char* sB = smem + kGuA;
 
-    // Half k-block h of k-block kb (k16 rows kb * 8 + h * 4 .. + 3), both matrices, into stage `stage`.
-    auto load_b = [&](int kb, int h, int stage) {
-        char* dst = sB + stage * kStageB;
-        for (int q = threadIdx.x; q < kChunks; q += kThreads) {
+    auto load_ab = [&](int hk, int st) {
+        char* a_dst = sA + st * kStageA;
+        #pragma unroll
+        for (int q = threadIdx.x; q < 2 * kMt1 * 8; q += kThreads) {
+            const int proj = q >> 9;
+            const int r = (q >> 3) & 63;
+            const int c = q & 7;
+            if (r < nrows) cp_async(a_dst + proj * (kMt1 * 128) + a_off_hk(r, c),
+                                    x_rot_slot + (((size_t) proj * kMt1 + r) * hidden + hk * 64 + c * 8));
+        }
+        char* b_dst = sB + st * kStageB;
+        for (int q = threadIdx.x; q < kChunksB; q += kThreads) {
             const int mk = q / kChunksRow;
             const int j = q - mk * kChunksRow;
             const uint16_t* w = (mk >> 2) ? wu : wg;
-            const uint16_t* src = w + ((size_t) (kb * 8 + h * 4 + (mk & 3)) * n16 + (col0 >> 4)) * (16 * KG) + j * 8;
-            cp_async(dst + mk * kRowB + j * 16, src);
+            const uint16_t* src = w + ((size_t) (hk * 4 + (mk & 3)) * n16 + (col0 >> 4)) * (16 * KG) + j * 8;
+            cp_async(b_dst + mk * kRowB + j * 16, src);
         }
     };
 
-    // Warp w rotates rows 8 w .. 8 w + 7. A warp whose first row is past nrows skips its rows (a
-    // warp-uniform test: no divergence around the shuffles); inside the last partial warp the rows
-    // past nrows read token 0 (s_tok is 0 there) and only feed output rows that are never stored.
-    const bool wrows = __any_sync(0xffffffffu, 8 * warp < nrows);  // vote: warp-uniform to the compiler
-
-    // Raw 4 elements (8 bytes) of row (8 warp + i), k-block kb. Four rolling slots per warp: slot i & 3 holds
-    // row i of the next block for the 4 k16 steps between its load and its rotation.
-    auto ldg_x = [&](int kb, int i) -> uint2 {
-        const int r = 8 * warp + i;
-        const char* p = reinterpret_cast<const char*>(x) + ((size_t) s_tok[r] * hidden + kb * kKb + 4 * lane) * 2;
-        return __ldg(reinterpret_cast<const uint2*>(p));
-    };
-
-    // Rotate slot i into A buffer `buf` for gate (suh sg) and up (suh su).
-    auto xform = [&](uint2 raw, half4 sg, half4 su, int buf, int i) {
-        const int r = 8 * warp + i;
-        half2 x01, x23;
-        to_half<BF16>(raw, x01, x23);
-        const int off = a_off(r, lane >> 1) + ((lane & 1) << 3);
-        *reinterpret_cast<uint2*>(sA + (buf * 2 + 0) * (kMt1 * 256) + off) = had_hf_pre(x01, x23, sg, lane);
-        *reinterpret_cast<uint2*>(sA + (buf * 2 + 1) * (kMt1 * 256) + off) = had_hf_pre(x01, x23, su, lane);
-    };
-
-    FragC cg[4][NB][2];
-    FragC cu[4][NB][2];
+    FragC cg[4][2];
+    FragC cu[4][2];
     #pragma unroll
-    for (int mb = 0; mb < 4; ++mb)
-        #pragma unroll
-        for (int s = 0; s < NB; ++s)
-            #pragma unroll
-            for (int n = 0; n < 2; ++n) {
-                cg[mb][s][n] = {};
-                cu[mb][s][n] = {};
-            }
-
-    // k16 step `ks` (0..7) of k-block with A buffer p, B stage ks >> 2.
-    auto mma_step = [&](int p, int ks) {
-        const char* bst = sB + (ks >> 2) * kStageB;
-        const int kk = ks & 3;
-        FragB bg[NB][2];
-        FragB bu[NB][2];
-        #pragma unroll
-        for (int s = 0; s < NB; ++s) {
-            dq_dispatch<KG, kCbMcg>(reinterpret_cast<const uint32_t*>(bst + kk * kRowB + (warp + 8 * s) * kTileB),
-                                    lane << 3, bg[s][0], bg[s][1]);
-            dq_dispatch<KG, kCbMcg>(reinterpret_cast<const uint32_t*>(bst + (4 + kk) * kRowB + (warp + 8 * s) * kTileB),
-                                    lane << 3, bu[s][0], bu[s][1]);
-        }
-        const char* ag = sA + (p * 2 + 0) * (kMt1 * 256);
-        const char* au = sA + (p * 2 + 1) * (kMt1 * 256);
-        #pragma unroll
-        for (int mb = 0; mb < 4; ++mb) {
-            if (mb < mblocks) {
-                const int off = a_off(mb * 16 + (lane & 15), 2 * ks + (lane >> 4));
-                FragA fa;
-                FragA fu;
-                ldsm4(fa, ag + off);
-                ldsm4(fu, au + off);
-                #pragma unroll
-                for (int s = 0; s < NB; ++s)
-                    #pragma unroll
-                    for (int n = 0; n < 2; ++n) {
-                        ptx_mma_m16n8k16(fa, bg[s][n], cg[mb][s][n]);
-                        ptx_mma_m16n8k16(fu, bu[s][n], cu[mb][s][n]);
-                    }
-            }
-        }
-    };
-
-    // Prologue: B for k-block 0 (both halves), block 0 rotated into A buffer 0, slots <- block 1.
-    load_b(0, 0, 0);
-    cp_async_fence();
-    load_b(0, 1, 1);
-    cp_async_fence();
-    uint2 xs[4];
-    half4 sg = ld_half4(suh_g + 4 * lane);
-    half4 su = ld_half4(suh_u + 4 * lane);
-    if (wrows) {
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) xs[i] = ldg_x(0, 4 * h + i);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) xform(xs[i], sg, su, 0, 4 * h + i);
-        }
-        if (kblocks > 1) {
-            sg = ld_half4(suh_g + kKb + 4 * lane);
-            su = ld_half4(suh_u + kKb + 4 * lane);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) xs[i] = ldg_x(1, i);
-        }
+    for (int mb = 0; mb < 4; ++mb) {
+        cg[mb][0] = {};
+        cg[mb][1] = {};
+        cu[mb][0] = {};
+        cu[mb][1] = {};
     }
-    cp_async_wait<1>();
-    __syncthreads();
 
-    for (int kb = 0; kb < kblocks; ++kb) {
-        const int p = kb & 1;
-        const bool next = kb + 1 < kblocks;
-        const bool next2 = kb + 2 < kblocks;
-        half4 sg2 = sg;
-        half4 su2 = su;
-        if (next2 && wrows) {
-            sg2 = ld_half4(suh_g + (kb + 2) * kKb + 4 * lane);
-            su2 = ld_half4(suh_u + (kb + 2) * kKb + 4 * lane);
-        }
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            if (i == 4) {
-                // Second half of block kb: its B stage landed; stage 0 is free for block kb + 1.
-                cp_async_wait<0>();
-                __syncthreads();
-                if (next) load_b(kb + 1, 0, 0);
-                cp_async_fence();
-            }
-            mma_step(p, i);
-            if (next && wrows) {
-                // Row (8 warp + i) of block kb + 1 into the other A buffer. Its slot refills with row i + 4 of
-                // block kb + 1 (steps 0..3) or row i - 4 of block kb + 2 (steps 4..7).
-                xform(xs[i & 3], sg, su, p ^ 1, i);
-                if (i < 4)
-                    xs[i & 3] = ldg_x(kb + 1, i + 4);
-                else if (next2)
-                    xs[i & 3] = ldg_x(kb + 2, i - 4);
-            }
-        }
-        // Block kb done on every warp: stage 1 is free, A buffer p ^ 1 is complete, stage 0 holds kb + 1.
-        cp_async_wait<0>();
+    load_ab(0, 0);
+    cp_async_fence();
+    if (hkblocks > 1) load_ab(1, 1);
+    cp_async_fence();
+
+    for (int hk = 0; hk < hkblocks; ++hk) {
+        const int st = hk & 1;
+        cp_async_wait<1>();
         __syncthreads();
-        if (next) load_b(kb + 1, 1, 1);
-        cp_async_fence();
-        sg = sg2;
-        su = su2;
-    }
-
-    // Epilogue, one 128-column Hadamard block at a time. The smem of the K loop is free (the last
-    // __syncthreads above came after the last MMA; no copies are pending).
-    float* Cg = reinterpret_cast<float*>(smem);
-    float* Cu = Cg + kMt1 * kCpitch;
-    const half* __restrict__ svh_g = tb.gate_svh[e];
-    const half* __restrict__ svh_u = tb.up_svh[e];
-    const half* __restrict__ suh_d = tb.down_suh[e];
-    #pragma unroll
-    for (int sb = 0; sb < NB; ++sb) {
-        if (sb) __syncthreads();
+        const char* ag = sA + st * kStageA;
+        const char* au = ag + kMt1 * 128;
+        const char* bst = sB + st * kStageB;
         #pragma unroll
-        for (int mb = 0; mb < 4; ++mb) {
-            if (mb < mblocks) {
-                const int r0 = mb * 16 + (lane >> 2);
-                #pragma unroll
-                for (int n = 0; n < 2; ++n) {
-                    const int c = warp * 16 + n * 8 + (lane & 3) * 2;
-                    *reinterpret_cast<float2*>(Cg + r0 * kCpitch + c) = make_float2(cg[mb][sb][n][0], cg[mb][sb][n][1]);
-                    *reinterpret_cast<float2*>(Cg + (r0 + 8) * kCpitch + c) = make_float2(cg[mb][sb][n][2], cg[mb][sb][n][3]);
-                    *reinterpret_cast<float2*>(Cu + r0 * kCpitch + c) = make_float2(cu[mb][sb][n][0], cu[mb][sb][n][1]);
-                    *reinterpret_cast<float2*>(Cu + (r0 + 8) * kCpitch + c) = make_float2(cu[mb][sb][n][2], cu[mb][sb][n][3]);
+        for (int kk = 0; kk < 4; ++kk) {
+            FragB bg0, bg1, bu0, bu1;
+            dq_dispatch<KG, kCbMcg>(reinterpret_cast<const uint32_t*>(bst + kk * kRowB + warp * kTileB),
+                                    lane << 3, bg0, bg1);
+            dq_dispatch<KG, kCbMcg>(reinterpret_cast<const uint32_t*>(bst + (4 + kk) * kRowB + warp * kTileB),
+                                    lane << 3, bu0, bu1);
+            #pragma unroll
+            for (int mb = 0; mb < 4; ++mb) {
+                if (mb < mblocks) {
+                    const int off = a_off_hk(mb * 16 + (lane & 15), 2 * kk + (lane >> 4));
+                    FragA fa, fu;
+                    ldsm4(fa, ag + off);
+                    ldsm4(fu, au + off);
+                    ptx_mma_m16n8k16(fa, bg0, cg[mb][0]);
+                    ptx_mma_m16n8k16(fa, bg1, cg[mb][1]);
+                    ptx_mma_m16n8k16(fu, bu0, cu[mb][0]);
+                    ptx_mma_m16n8k16(fu, bu1, cu[mb][1]);
                 }
             }
         }
         __syncthreads();
-        // Warp w: rows 8 w .. 8 w + 7, skipped as a whole past nrows (warp-uniform); inside the last
-        // partial warp rows past nrows are transformed from stale values and not stored.
-        const int cb = col0 + sb * 128 + 4 * lane;
-        const half4 sd = ld_half4(suh_d + cb);
+        if (hk + 2 < hkblocks) load_ab(hk + 2, st);
+        cp_async_fence();
+    }
+    cp_async_wait<0>();
+
+    // Epilogue: 128-column Hadamard block processed in two 32-row halves so 2 * 32 * 136 * 4 = 34.8 KiB fits smem.
+    constexpr int kHalfRows = kMt1 / 2;
+    float* Cg = reinterpret_cast<float*>(smem);
+    float* Cu = Cg + kHalfRows * kCpitch;
+    const half* __restrict__ svh_g = tb.gate_svh[e];
+    const half* __restrict__ svh_u = tb.up_svh[e];
+    const half* __restrict__ suh_d = tb.down_suh[e];
+    const int cb = col0 + 4 * lane;
+    const half4 sd = ld_half4(suh_d + cb);
+
+    #pragma unroll
+    for (int hm = 0; hm < 2; ++hm) {
+        if (hm) __syncthreads();
+        #pragma unroll
+        for (int dm = 0; dm < 2; ++dm) {
+            const int mb = hm * 2 + dm;
+            if (mb < mblocks) {
+                const int r0 = dm * 16 + (lane >> 2);
+                #pragma unroll
+                for (int n = 0; n < 2; ++n) {
+                    const int c = warp * 16 + n * 8 + (lane & 3) * 2;
+                    *reinterpret_cast<float2*>(Cg + r0 * kCpitch + c) = make_float2(cg[mb][n][0], cg[mb][n][1]);
+                    *reinterpret_cast<float2*>(Cg + (r0 + 8) * kCpitch + c) = make_float2(cg[mb][n][2], cg[mb][n][3]);
+                    *reinterpret_cast<float2*>(Cu + r0 * kCpitch + c) = make_float2(cu[mb][n][0], cu[mb][n][1]);
+                    *reinterpret_cast<float2*>(Cu + (r0 + 8) * kCpitch + c) = make_float2(cu[mb][n][2], cu[mb][n][3]);
+                }
+            }
+        }
+        __syncthreads();
+        const int rbase = hm * 32 + 4 * warp;
+        const int wr = __any_sync(0xffffffffu, rbase < nrows) ? 4 : 0;
         #pragma unroll 2
-        for (int i = 0; i < (wrows ? 8 : 0); ++i) {
-            const int r = 8 * warp + i;
-            float4 g = had_ff_post(*reinterpret_cast<const float4*>(Cg + r * kCpitch + 4 * lane), svh_g + cb, lane);
-            float4 u = had_ff_post(*reinterpret_cast<const float4*>(Cu + r * kCpitch + 4 * lane), svh_u + cb, lane);
+        for (int i = 0; i < wr; ++i) {
+            const int rl = 4 * warp + i;
+            const int r = hm * 32 + rl;
+            float4 g = had_ff_post(*reinterpret_cast<const float4*>(Cg + rl * kCpitch + 4 * lane), svh_g + cb, lane);
+            float4 u = had_ff_post(*reinterpret_cast<const float4*>(Cu + rl * kCpitch + 4 * lane), svh_u + cb, lane);
             half2 a01 = __floats2half2_rn(silu_mul(g.x, u.x, limit), silu_mul(g.y, u.y, limit));
             half2 a23 = __floats2half2_rn(silu_mul(g.z, u.z, limit), silu_mul(g.w, u.w, limit));
             const uint2 o = had_hf_pre(a01, a23, sd, lane);
@@ -477,30 +409,67 @@ __device__ __forceinline__ void gu_unit(const void* __restrict__ x, int hidden, 
 }
 
 template <int KG, bool BF16>
-__global__ void __launch_bounds__(kThreads, 1)
+__global__ void __launch_bounds__(kThreads, 2)
 gu_kernel(const void* __restrict__ x, int hidden, int inter, Tables tb, const int* __restrict__ token_sorted,
-          const int4* __restrict__ items, int* __restrict__ ctrl, half* __restrict__ a2, float limit)
+          const int4* __restrict__ items, int* __restrict__ ctrl, half* __restrict__ a2, float limit,
+          half* __restrict__ x_rot)
 {
     extern __shared__ __align__(16) char smem[];
-    int* s_tok = reinterpret_cast<int*>(smem + kGuA + 2 * gu_stage_bytes(KG));
-    int* s_unit = s_tok + kMt1;
-    const int nt2 = inter >> 8;                       // 256-column units
-    const int nt = nt2 + ((inter & 255) ? 1 : 0);     // + one 128-column unit when inter % 256 == 128
-    const int units = ctrl[kCtrlItems1] * nt;
-    while (true) {
-        if (threadIdx.x == 0) *s_unit = atomicAdd(&ctrl[kCtrlTicket1], 1);
-        __syncthreads();
-        const int u = *s_unit;
-        if (u >= units) break;
-        const int item = u / nt;
-        const int j = u - item * nt;
-        const int4 it = items[item];
-        if (threadIdx.x < kMt1) s_tok[threadIdx.x] = threadIdx.x < it.z ? token_sorted[it.y + threadIdx.x] : 0;
-        __syncthreads();
-        if (j < nt2)
-            gu_unit<KG, 2, BF16>(x, hidden, inter, tb, a2, limit, smem, s_tok, it.x, it.y, it.z, j * 256);
-        else
-            gu_unit<KG, 1, BF16>(x, hidden, inter, tb, a2, limit, smem, s_tok, it.x, it.y, it.z, nt2 * 256);
+    int* s_unit = reinterpret_cast<int*>(smem + kGuA + 2 * gu_stage_bytes(KG));
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int kblocks = hidden / kKb;
+    const int nt = inter >> 7;
+    const int n_items = ctrl[kCtrlItems1];
+    auto grid = cooperative_groups::this_grid();
+
+    for (int base = 0; base < n_items; base += kSlabItems) {
+        const int n_slab = min(kSlabItems, n_items - base);
+        const int rot_tasks = n_slab * kblocks;
+        // Phase A: cooperatively rotate slab items once into L2-resident x_rot [slot][2][64][hidden].
+        for (int t = blockIdx.x; t < rot_tasks; t += gridDim.x) {
+            const int slot = t / kblocks;
+            const int kb = t - slot * kblocks;
+            const int4 it = items[base + slot];
+            const int e = it.x;
+            const int row0 = it.y;
+            const int nrows = it.z;
+            const int wr_rot = __any_sync(0xffffffffu, 8 * warp < nrows) ? 8 : 0;
+            const half4 sg = ld_half4(tb.gate_suh[e] + kb * kKb + 4 * lane);
+            const half4 su = ld_half4(tb.up_suh[e] + kb * kKb + 4 * lane);
+            half* dst_g = x_rot + ((size_t) (slot * 2 + 0) * kMt1 * hidden + kb * kKb + 4 * lane);
+            half* dst_u = x_rot + ((size_t) (slot * 2 + 1) * kMt1 * hidden + kb * kKb + 4 * lane);
+            #pragma unroll 2
+            for (int i = 0; i < wr_rot; ++i) {
+                const int r = 8 * warp + i;
+                const int tok_id = r < nrows ? token_sorted[row0 + r] : 0;
+                const char* xp = reinterpret_cast<const char*>(x) + ((size_t) tok_id * hidden + kb * kKb + 4 * lane) * 2;
+                const uint2 raw = __ldg(reinterpret_cast<const uint2*>(xp));
+                half2 x01, x23;
+                to_half<BF16>(raw, x01, x23);
+                const uint2 og = had_hf_pre(x01, x23, sg, lane);
+                const uint2 ou = had_hf_pre(x01, x23, su, lane);
+                if (r < nrows) *reinterpret_cast<uint2*>(dst_g + (size_t) r * hidden) = og;
+                if (r < nrows) *reinterpret_cast<uint2*>(dst_u + (size_t) r * hidden) = ou;
+            }
+        }
+        if (blockIdx.x == 0 && threadIdx.x == 0) ctrl[kCtrlTicket1] = 0;
+        grid.sync();
+
+        // Phase B: compute all n_slab * nt 128-column units at 2 CTAs/SM reading rotated x_rot from L2.
+        const int slab_units = n_slab * nt;
+        while (true) {
+            if (threadIdx.x == 0) *s_unit = atomicAdd(&ctrl[kCtrlTicket1], 1);
+            __syncthreads();
+            const int u = __shfl_sync(0xffffffffu, *s_unit, 0);
+            if (u >= slab_units) break;
+            const int slot = u / nt;
+            const int j = u - slot * nt;
+            const int4 it = items[base + slot];
+            const half* x_slot = x_rot + (size_t) slot * 2 * kMt1 * hidden;
+            gu_unit_nb1<KG>(x_slot, hidden, inter, tb, a2, limit, smem, it.x, it.y, it.z, j * 128);
+        }
+        grid.sync();
     }
 }
 
