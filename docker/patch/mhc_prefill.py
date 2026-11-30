@@ -280,15 +280,15 @@ def install() -> str:
 
     def _wrapped_forward(
         self,
+        x,
         positions,
-        hidden_states,
-        residual,
+        input_ids,
+        pre_mix=None,
         post_mix=None,
         res_mix=None,
-        pre_mix=None,
+        residual=None,
         engram_hashes=None,
         engram_mask=None,
-        input_ids=None,
     ):
         # Fast path: only intercept eager prefill calls with T >= MIN_T.
         if (
@@ -299,11 +299,10 @@ def install() -> str:
             or self.use_sequence_parallel
         ):
             return orig(
-                self, positions, hidden_states, residual, post_mix, res_mix,
-                pre_mix, engram_hashes, engram_mask, input_ids,
+                self, x, positions, input_ids, pre_mix, post_mix, res_mix,
+                residual, engram_hashes, engram_mask,
             )
 
-        x = hidden_states
         if self.engram is not None and engram_hashes is not None:
             residual = mdl.mhc_post_tilelang(x, residual, post_mix, res_mix)
             residual = self.engram(
