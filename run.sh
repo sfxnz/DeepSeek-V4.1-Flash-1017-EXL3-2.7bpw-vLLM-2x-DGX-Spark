@@ -871,9 +871,19 @@ cleanup_worker_on_failure() {
   exit "$rc"
 }
 
-# Start the head once the worker reached its rendezvous (replaces a fixed 25 s sleep).
+# Start the head in parallel once the worker container is confirmed running (overlapping both ranks'
+# ~17 s Python/vLLM imports before TCP rendezvous). Set WAIT_WORKER_MARK=1 to restore serial wait.
 wait_worker_launch() {
   local i st logs
+  st=0
+  worker_state || st=$?
+  if [[ "$st" == 1 ]]; then
+    fail_worker_exited
+  fi
+  if [[ "${WAIT_WORKER_MARK:-0}" != "1" ]]; then
+    log "Worker container running on $WORKER_HOST (connecting to $HEAD_IP:$MASTER_PORT in parallel). Starting head."
+    return 0
+  fi
   for i in $(seq 1 60); do
     st=0
     worker_state || st=$?
@@ -890,7 +900,7 @@ wait_worker_launch() {
   log "No '$WORKER_LAUNCH_MARK' in the worker log after 120s. Starting head anyway."
 }
 
-# Wait for 127.0.0.1:$1/health and /v1/models (listing SERVED_NAME) while container $2 runs: $3 polls 5 s apart.
+# Wait for 127.0.0.1:$1/health and /v1/models (listing SERVED_NAME) while container $2 runs: $3 polls 1 s apart.
 wait_ready() {
   local port="$1" name="$2" polls="$3" i body st
   log "Waiting for http://127.0.0.1:${port}/health and /v1/models"
@@ -916,9 +926,9 @@ wait_ready() {
         fail_worker_exited
       fi
     fi
-    sleep 5
-    if (( i % 12 == 0 )); then
-      log "still loading… (${i}×5s) — docker logs -f $name"
+    sleep 1
+    if (( i % 60 == 0 )); then
+      log "still loading... (${i}s) - docker logs -f $name"
     fi
   done
   echo "Timed out waiting for API. Recent logs:" >&2
@@ -965,7 +975,7 @@ start_gateway() {
     --port "$PORT" \
     --tokenizer "$SNAPSHOT_IN_CONTAINER/tokenizer.json" \
     --served-model-name "$SERVED_NAME"
-  wait_ready "$PORT" "$GATEWAY_CONTAINER_NAME" 12
+  wait_ready "$PORT" "$GATEWAY_CONTAINER_NAME" 60
 }
 
 # Grep both ranks' logs (and the gateway's) for the engagement markers kept next to each patch.
@@ -1063,7 +1073,7 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
   fi
   HEAD_STARTED=1
   start_local 0
-  wait_ready "$VLLM_API_PORT" "$CONTAINER_NAME" 720
+  wait_ready "$VLLM_API_PORT" "$CONTAINER_NAME" 3600
   start_gateway
   trap - EXIT INT
   audit_engagement
@@ -1074,7 +1084,7 @@ elif [[ "$ROLE" == "worker" ]]; then
   log "Worker rank 1 is up. Head should start next."
 else
   start_local 0
-  wait_ready "$VLLM_API_PORT" "$CONTAINER_NAME" 720
+  wait_ready "$VLLM_API_PORT" "$CONTAINER_NAME" 3600
   start_gateway
   audit_engagement
   warmup
