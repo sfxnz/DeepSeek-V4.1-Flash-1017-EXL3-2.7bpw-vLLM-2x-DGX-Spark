@@ -1,0 +1,8 @@
+http://127.0.0.1:8001/v1/chat/completions words=2 ptoks=[25, 25, 25, 25, 25] med_ms=180.9 all=[151.1, 178.8, 186.0, 186.6, 180.9]
+http://127.0.0.1:8001/v1/chat/completions words=6 ptoks=[41, 41, 41, 41, 41] med_ms=207.7 all=[195.7, 205.5, 207.7, 208.1, 210.7]
+http://127.0.0.1:8001/v1/chat/completions words=12 ptoks=[65, 65, 65, 65, 65] med_ms=228.9 all=[228.9, 229.4, 229.2, 226.3, 222.5]
+http://127.0.0.1:8001/v1/chat/completions words=20 ptoks=[97, 97, 97, 97, 97] med_ms=238.7 all=[238.7, 238.4, 234.5, 240.7, 242.5]
+http://127.0.0.1:8000/v1/chat/completions words=2 ptoks=[25, 25, 25, 25, 25] med_ms=184.8 all=[175.9, 184.8, 189.1, 190.4, 180.1]
+http://127.0.0.1:8000/v1/chat/completions words=6 ptoks=[41, 41, 41, 41, 41] med_ms=205.8 all=[204.4, 205.8, 214.4, 204.8, 214.1]
+http://127.0.0.1:8000/v1/chat/completions words=12 ptoks=[65, 65, 65, 65, 65] med_ms=219.7 all=[213.7, 226.6, 212.4, 219.7, 223.9]
+http://127.0.0.1:8000/v1/chat/completions words=20 ptoks=[97, 97, 97, 97, 97] med_ms=240.1 all=[231.5, 235.3, 240.1, 240.5, 241.8]

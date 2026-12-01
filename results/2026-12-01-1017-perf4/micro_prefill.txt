@@ -1,0 +1,101 @@
+ctx=4096 pp_warm run=1 doc=4078 ttft=1.95s rate=2092.1 tok/s acc=-
+ctx=4096 pp_warm run=2 doc=4012 ttft=2.00s rate=2005.1 tok/s acc=-
+ctx=4096 pp_novel run=1 doc=4020 ttft=1.76s rate=2292.4 tok/s acc=-
+ctx=4096 pp_novel run=2 doc=3995 ttft=1.75s rate=2290.3 tok/s acc=-
+ctx=4096 tg run=1 doc=4073 ttft=1.92s rate=47.7 tok/s acc=2.666666666666667
+ctx=4096 tg run=2 doc=4082 ttft=1.92s rate=46.1 tok/s acc=2.5384615384615383
+ctx=16384 pp_warm run=1 doc=16270 ttft=5.90s rate=2757.2 tok/s acc=-
+ctx=16384 pp_warm run=2 doc=16355 ttft=5.43s rate=3011.8 tok/s acc=-
+ctx=16384 pp_novel run=1 doc=16297 ttft=5.20s rate=3132.5 tok/s acc=-
+ctx=16384 pp_novel run=2 doc=16358 ttft=5.22s rate=3133.3 tok/s acc=-
+ctx=16384 tg run=1 doc=16189 ttft=5.35s rate=46.5 tok/s acc=2.75
+ctx=16384 tg run=2 doc=15948 ttft=5.30s rate=49.2 tok/s acc=3.272727272727273
+ctx=65536 pp_warm run=1 doc=48067 ttft=16.62s rate=2892.5 tok/s acc=-
+ctx=65536 pp_warm run=2 doc=64841 ttft=19.95s rate=3250.9 tok/s acc=-
+ctx=65536 pp_novel run=1 doc=65534 ttft=19.64s rate=3336.7 tok/s acc=-
+ctx=65536 pp_novel run=2 doc=65509 ttft=20.20s rate=3244.0 tok/s acc=-
+ctx=65536 tg run=1 doc=64972 ttft=19.55s rate=48.6 tok/s acc=2.666666666666667
+ctx=65536 tg run=2 doc=65119 ttft=20.21s rate=32.6 tok/s acc=2.2
+SUMMARY [
+ {
+  "ctx": 4096,
+  "phase": "pp_warm",
+  "median_rate_tok_s": 2048.6,
+  "median_ttft_s": 1.98,
+  "doc_tokens": 4078,
+  "acceptance_len": 0.0,
+  "runs": 2
+ },
+ {
+  "ctx": 4096,
+  "phase": "pp_novel",
+  "median_rate_tok_s": 2291.3,
+  "median_ttft_s": 1.75,
+  "doc_tokens": 4020,
+  "acceptance_len": 0.0,
+  "runs": 2
+ },
+ {
+  "ctx": 4096,
+  "phase": "tg",
+  "median_rate_tok_s": 46.9,
+  "median_ttft_s": 1.92,
+  "doc_tokens": 4073,
+  "acceptance_len": 2.6,
+  "runs": 2
+ },
+ {
+  "ctx": 16384,
+  "phase": "pp_warm",
+  "median_rate_tok_s": 2884.5,
+  "median_ttft_s": 5.67,
+  "doc_tokens": 16270,
+  "acceptance_len": 0.0,
+  "runs": 2
+ },
+ {
+  "ctx": 16384,
+  "phase": "pp_novel",
+  "median_rate_tok_s": 3132.9,
+  "median_ttft_s": 5.21,
+  "doc_tokens": 16297,
+  "acceptance_len": 0.0,
+  "runs": 2
+ },
+ {
+  "ctx": 16384,
+  "phase": "tg",
+  "median_rate_tok_s": 47.8,
+  "median_ttft_s": 5.33,
+  "doc_tokens": 16189,
+  "acceptance_len": 3.01,
+  "runs": 2
+ },
+ {
+  "ctx": 65536,
+  "phase": "pp_warm",
+  "median_rate_tok_s": 3071.7,
+  "median_ttft_s": 18.28,
+  "doc_tokens": 48067,
+  "acceptance_len": 0.0,
+  "runs": 2
+ },
+ {
+  "ctx": 65536,
+  "phase": "pp_novel",
+  "median_rate_tok_s": 3290.3,
+  "median_ttft_s": 19.92,
+  "doc_tokens": 65534,
+  "acceptance_len": 0.0,
+  "runs": 2
+ },
+ {
+  "ctx": 65536,
+  "phase": "tg",
+  "median_rate_tok_s": 40.6,
+  "median_ttft_s": 19.88,
+  "doc_tokens": 64972,
+  "acceptance_len": 2.43,
+  "runs": 2
+ }
+]

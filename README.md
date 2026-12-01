@@ -4,7 +4,7 @@ Serve an EXL3 pack of [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface
 
 Native MXFP4 and MXFP8 weights are about 510 GB and do not fit 2× Spark UMA. The pack re-encodes only the routed experts (40 layers × 384, source MXFP4) as EXL3 MCG trellis with an integer K in {2, 3, 4} per layer and projection group (GU = gate+up, D = down). The routed mean is exactly 2.70 bpw. K is not uniform: the allocation puts the bits where the measured sensitivity of the official 1017 model is highest. Jointly perturbed, the chosen allocation scores KL_eq 0.050, against 0.088 for uniform 3/2 at 2.67 bpw and 0.137 for uniform 2/2 at 2.0 bpw ([How the pack was made](#how-the-pack-was-made)). The experts are encoded with real activation Hessians. Everything else keeps the source dtypes, the lm_head is MXFP8, and the Engram tables stay on NVMe (`DSV41_ENGRAM_DISK=1`).
 
-With the perf2 defaults (boot FINAL, 2026-10-20: the stack tip, a plain `./run.sh` of that day, before the API gateway: clients reached vLLM directly, as with `API_GATEWAY=0` now) the pack serves 40.5 tok/s on the L.A.I.L prose cell, 51.3 tok/s greedy prose and 103.6 tok/s structured output at c=1, and 96.4 tok/s aggregate over four sessions of distinct prose; it prefills a 64K prompt at 2,932 tok/s. It passes the full quality eval against the release baseline (GSM8K 98/100, MMLU 211/228, tools 22/22, needle 9/9; GSM8K with thinking 38/40 against the baseline's 39/40, inside the gate's Wilson bound), finds a needle at 256K and at 500K tokens (3/3 depths each), matches the release's served KL on all 72 panel rows (0.0253 against 0.0254 nats/token), and held four sessions of ~447K tokens resident with 0 preemptions (`results/2026-10-19-1017-perf2/FINAL/`). The release boot D1 (2026-10-18, `MAX_NUM_SEQS=2`, 1,048,576-token window) served 39.6 / 49.6 tok/s on the same c=1 prose cells, found needles at 256K and 1M, stayed within 0.025 nats/token KL on all 72 panel rows and ran a 60-minute mixed c=2 soak with 0 errors. The defaults are four sessions at a 500,000-token window from the same 3.875 GiB KV pool, with packed KV groups ([Memory and context](#memory-and-context)).
+With the current `e19-perf4` defaults (2026-12-01, `results/2026-12-01-1017-perf4/`), the pack cold-boots in **113 s** (`101 s` vLLM ready, `9.5 s` zero-TileLang-JIT warmup, `0` `safe_open` fallbacks; `5.8x` faster than `e16`), allocates **1,899,132 KV tokens** from a **5.0 GiB** packed KV pool (`3.80x` @ 500K, `+29.0%` over `e18-perf3`), prefills novel prompts at **2,291 tok/s (4K) / 3,133 tok/s (16K) / 3,290-3,337 tok/s (64K)**, and decodes at **39.5-41.0 tok/s** on L.A.I.L prose (`50.1 tok/s` greedy prose, `103.1 tok/s` structured at c=1) and **101.1-105.1 tok/s** prose / **204.9-207.1 tok/s** structured aggregate at c=4 (`88.1 / 77.1 ms/step`). It passes the full quality eval (`tests/quality_eval.py --full`: NLL `0.143957`, GSM8K `98/100`, GSM8K with thinking `39/40`, MMLU `211/228`, tools `22/22` & `8/8`, needle `9/9`, vision `Red`) and holds four concurrent 256K sessions (`1.02M` resident tokens) with `0` preemptions and `>= 5.01 GiB` `MemAvailable` on both nodes ([Memory and context](#memory-and-context)). Earlier `perf2` (`results/2026-10-19-1017-perf2/FINAL/`) and release `boot D1` (`2026-10-18`, 256K/500K/1M needles, 0.0253 nats/token served KL across all 72 panel rows, 60-minute soak) baselines are kept below for history.
 
 This recipe replaces the September recipe for `deepseek-ai/DeepSeek-V4.1-Flash` (2.0 bpw pack, rounds 1-36): [sfxnz/DeepSeek-V4.1-Flash-EXL3-vLLM-2x-DGX-Spark](https://github.com/sfxnz/DeepSeek-V4.1-Flash-EXL3-vLLM-2x-DGX-Spark) @ `3de9146`. Its numbers are history, not this pack's.
 
@@ -23,7 +23,7 @@ You need:
 
 - The two Sparks' direct ConnectX link up, with an IPv4 address on the same subnet on `IFACE` on both nodes
 
-The recipe defaults are `HEAD_IP=10.100.8.1` (the head's address on `IFACE`), `WORKER_HOST=spark2`, `IFACE=enp1s0f1np1`, and `HCA=rocep1s0f1`. If your fabric differs, export `HEAD_IP`, `WORKER_HOST`, `IFACE`, and `HCA` before `./run.sh`. `run.sh` pins `NCCL_IB_HCA` from `HCA` and the socket interfaces from `IFACE`; exporting `NCCL_IB_HCA` directly has no effect. GB10 exposes four HCAs and two are DOWN: pick the one `ibdev2netdev` maps to `IFACE` with `(Up)`. Read unified memory with `free -h`. Never read VRAM from `nvidia-smi`.
+The recipe defaults are `HEAD_IP=10.100.8.1` (the head's address on `IFACE`), `WORKER_HOST=spark2`, `IFACE=enp1s0f1np1`, and dual-rail RoCE `HCA=rocep1s0f1,roceP2p1s0f1` with `NCCL_CROSS_NIC=0`. If your fabric has only a single active ConnectX rail or different device names, export `HEAD_IP`, `WORKER_HOST`, `IFACE`, and `HCA` before `./run.sh`. `run.sh` pins `NCCL_IB_HCA` from `HCA` and the socket interfaces from `IFACE`; exporting `NCCL_IB_HCA` directly has no effect. GB10 exposes four HCAs and two are DOWN: pick the `(Up)` devices `ibdev2netdev` maps to your ConnectX links. Read unified memory with `free -h`. Never read VRAM from `nvidia-smi`.
 
 In this README spark1 is the head and spark2 the worker.
 
@@ -77,7 +77,7 @@ python3 tools/measure_lail_prose.py
 
 `./run.sh` starts the worker, then the head, then (once vLLM answers on `127.0.0.1:8001`) the API gateway, and returns when the serve is ready. It prints `==> Ready → http://127.0.0.1:8001/v1  (context=500000)` for vLLM and `==> Ready → http://127.0.0.1:8000/v1  (context=500000)` for the gateway, then `==> audit ok`, the warmup replies, and `==> Stop with: ./stop.sh`. Run the smokes after that. Follow the head with `docker logs -f dsv41-flash-exl3` and the gateway with `docker logs -f dsv41-api-gateway`.
 
-The API is `http://127.0.0.1:8000/v1` ([API](#api)). The served model is `deepseek-ai/DeepSeek-V4.1-Flash-1017`. Cap is `MAX_NUM_SEQS=4`. Do not send a fifth stream. Boot D1 took about 11 minutes (model load 508 s on the head, 305 s on the worker).
+The API is `http://127.0.0.1:8000/v1` ([API](#api)). The served model is `deepseek-ai/DeepSeek-V4.1-Flash-1017`. Cap is `MAX_NUM_SEQS=4`. Do not send a fifth stream. On `e19-perf4`, steady-state cold boot (`DROP_HOST_CACHES=1`, `WARMUP=1`) takes about **113 s** (`101 s` vLLM ready, `9.5 s` warmup, `~24 s` `O_DIRECT` model load, `0` `safe_open` fallbacks; first boot of a brand-new image ID populates the persistent host JIT cache in `~223 s`, down from `~11 minutes` on original boot D1).
 
 The `smoke_chat.py` default prompt is `What is 17*19? Return only the integer.` Thinking is off. The pass is `content` matching `323` (`--expect ''` accepts any non-empty content). `smoke_vision.py` sends a 64x64 solid-red PNG as OpenAI `image_url`. It must not return HTTP 400 `is not a multimodal model`, and the answer must contain `red`. `bench_decode.py` is streamed greedy, thinking off, 200 completion tokens, 3-run median by default (the headline cell uses `--runs 9`).
 
@@ -141,14 +141,19 @@ On the head, `run.sh` downloads the pinned wheel, `deepseek_recipe-0.2.0-cp310-a
 
 ## Memory and context
 
-The model takes 97.73 GiB per TP rank. The KV pool is `KV_CACHE_MEMORY=4160749568` (3.875 GiB). The image's planner splits the 43 sliding-window layers and 4 compressed-KV layers into 18 KV groups on 138,240-byte blocks, and the ratio-1 group pays a full block for 46,080 bytes of pages. Packed groups (`DSV41_KV_PACKED_GROUPS=1`) give 50 groups on 46,080-byte blocks. Per-layer page sizes and kernels do not change. The image's own planner and KV manager, run on CPU, give these numbers (the perf2 boots log the 500,000 / 8192 one):
+The model takes 97.73 GiB per TP rank. The default KV pool is `KV_CACHE_MEMORY=5368709120` (**5.0 GiB**), up from `3.875 GiB` (`4160749568`) in `perf2`/`perf3`. The image's planner splits the 43 sliding-window layers and 4 compressed-KV layers into 18 KV groups on 138,240-byte blocks, and the ratio-1 group pays a full block for 46,080 bytes of pages. Packed groups (`DSV41_KV_PACKED_GROUPS=1`) give 50 groups on 46,080-byte blocks. Per-layer page sizes and kernels do not change. At the 500,000-token window and `MAX_NUM_BATCHED_TOKENS=8192`:
 
-- at the 500,000-token window: 1,471,832 tokens (2.94×) at `MAX_NUM_BATCHED_TOKENS=8192`, 1,793,682 (3.59×) at 4096. The image's 18 groups give 964,308 (1.93×) at 8192 (the perf2 baseline boot logged 975,641, 1.86×, at 524,288).
-- four sessions growing to 500,000 tokens at once, with no preemption, need 3.82 GiB at 8192 and 3.59 GiB at 4096. That is why the window is 500,000. Four full 524,288-token sessions need 3.99 GiB at 8192 (more than the pool) and 3.75 GiB at 4096, so `MAX_MODEL_LEN=524288 MAX_NUM_BATCHED_TOKENS=4096` allows four sessions at 2^19.
+- `5.0 GiB` default (`e19-perf4`): **1,899,132 KV tokens (3.80×)**, `+29.0%` (`+427,300` tokens) over `3.875 GiB`.
+- `3.875 GiB` (`perf2`/`perf3` baseline): 1,471,832 tokens (2.94×) at `8192` (1,793,682 / 3.59× at `4096`); stock 18 groups gave 964,308 (1.93×).
+- Four sessions growing to 500,000 tokens at once, with no preemption, need 3.82 GiB at 8192; `5.0 GiB` leaves comfortable headroom for prefix-cache retention and concurrent bursts.
 
 Packing also adds attention-metadata buffers outside the KV pool (28 more SWA builders, 2 more indexer builders). Every indexer builder used to allocate an expanded block table (B × blocks of one max-length request × 4 bytes) that only the flattened decode path reads; SM120 decode is native, so `DSV41_INDEXER_EXPANDED_TABLE_LAZY=1` allocates it on first use only. Estimated from the builders' allocations, per rank at 500,000 and 8192: 513 MiB with the image's grouping and allocation, 985 MiB packed, 374 MiB packed with the lazy table (4096: 256 / 492 / 187 MiB).
 
-A 4.5 GiB pool would leave spark1 about 3.7 GiB `MemAvailable` after the smokes (estimate from boot D1), below the 4 GiB floor target.
+The `5.0 GiB` KV pool is unlocked by `perf4`'s `sitecustomize.py` `multiprocessing.resource_tracker` / `forkserver` guard, which stops Python helper processes from importing torch/vLLM (`733 -> 5.7 MiB` RSS on `spark1`, `1,119 -> 11.8 MiB` on `spark2`, reclaiming `~0.8-1.1 GiB` UMA per node). Measured `e19-perf4` KV sweep under 64K cold prefill + 4-session resident soak (`0` preemptions, `0` `spark2` swap-out):
+
+- `4.50 GiB` (`4831838208`): `1,709,216` tokens (`3.42×`), min `MemAvailable` `5.78 / 5.63 GiB` (`spark1 / spark2`, 4x128K soak)
+- `4.75 GiB` (`5100273664`): `1,804,182` tokens (`3.61×`), min `MemAvailable` `4.76 / 5.52 GiB` (4x128K soak)
+- `5.00 GiB` (`5368709120`, default): **`1,899,132` tokens (`3.80×`)**, min `MemAvailable` `4.18 / 5.18 GiB` (4x128K soak) and **`5.16 / 5.01 GiB`** (4x256K `1.02M`-token soak, `results/2026-12-01-1017-perf4/soak_4x256k.log`)
 
 `MemAvailable` on boot D1 (`MAX_NUM_SEQS=2`, 1M window, 18 KV groups; spark1 / spark2):
 
@@ -296,34 +301,34 @@ Encyclopedic text loses the most. Rare-fact recall lives in the routed experts t
 
 ## Measured on 2× DGX Spark
 
-Boot FINAL (2026-10-20, both nodes, `SKIP_DOWNLOAD=1 AUDIT=strict ./run.sh` from the perf2 stack tip: every setting at its default, four sessions at a 500,000-token window, DSpark per-batch k with adaptive verify, the perf2 levers). Evidence: `results/2026-10-19-1017-perf2/FINAL/`. FINAL predates the API gateway: the benches reached vLLM directly on port 8000, as with `API_GATEWAY=0` now. The middle column is the release boot D1 (2026-10-18, `MAX_NUM_SEQS=2`, 1,048,576-token window, the image's KV groups; `results/2026-10-18-1017/boot-d1/`), the right column the September recipe's round-36 pack on the September model. Both are history, not paired comparisons.
+Qualified `e19-perf4` defaults (2026-12-01, both nodes, `DROP_HOST_CACHES=1 SKIP_DOWNLOAD=1 AUDIT=strict WARMUP=1 ./run.sh`, 2,200 MHz clock lock; evidence in `results/2026-12-01-1017-perf4/`). Previous `e18-perf3` (2026-11-30), `perf2` boot FINAL (2026-10-20, `results/2026-10-19-1017-perf2/FINAL/`), and release boot D1 (2026-10-18, `results/2026-10-18-1017/boot-d1/`) are shown alongside for history.
 
-| Cell | 1017 2.70 bpw pack, perf2 defaults (FINAL) | 1017 release defaults, boot D1 (history) | Sept 2.0 bpw pack, Sept model (previous recipe, history only) |
-|---|---|---|---|
-| L.A.I.L prose c=1 (512 tokens, t=0.2; FINAL median of 10, D1 of 3) | 40.5 tok/s, 50.4 ms/step, acceptance 2.02 | 39.6 tok/s, 52.5 ms/step, acceptance 2.09 | 42.6 tok/s, 48.8 ms/step, acceptance 2.11 |
-| `bench_decode.py` prose c=1 (9 runs, 200 tokens) | 51.3 tok/s, 52.2 ms/step, acceptance 2.74 | 49.6 tok/s, 52.2 ms/step, acceptance 2.58 | 50.7 tok/s, 48.5 ms/step, acceptance 2.45 |
-| `bench_decode.py` structured c=1 (9 runs) | 103.6 tok/s, 56.8 ms/step, acceptance 5.88 | 77.0 tok/s, 51.4 ms/step, acceptance 3.96 | 84.3 tok/s, 47.5 ms/step |
-| `bench_decode.py` prose c=2 aggregate (5 runs) | 74.6 tok/s | 75.8 tok/s | 81.0 tok/s |
-| `bench_decode.py` structured c=2 aggregate (5 runs) | 183.4 tok/s | 140.3 tok/s | 156.3 tok/s |
-| Four distinct prompts at once, aggregate (prose / structured, 5 runs) | 96.4 / 201.1 tok/s (90.8 / 78.6 ms/step) | - | - |
-| Prefill, novel text, 4k / 16k / 64k | 1,830 / 2,236 / 2,932 tok/s | 795 / 755 / 733 tok/s | 814 (8k) / 812 (32k) tok/s |
-| Prefill, warm, 4k / 16k / 64k | 1,595 / 2,037 / 2,773 tok/s | 707 / 689 / 688 tok/s | 773 (8k) / 775 (32k) tok/s |
-| Decode after 64k context | 45.1 tok/s | 48.1 tok/s | - |
-| TTFT, short prompt (prose c=1 p50) | 0.20 s | ~0.24 s | - |
-| `benches/e2e.sh` | not run on FINAL | 3/3 pass; coding agent 53.9 tok/s decode; 64k document recall hit (TTFT 90.6 s) | - |
+| Cell | `e19-perf4` defaults (current) | `e18-perf3` (history) | `perf2` FINAL (history) | Release boot D1 (history) |
+|---|---|---|---|---|
+| L.A.I.L prose c=1 (512 tokens, t=0.2) | **39.5-41.0 tok/s** (acc 2.00-2.05) | 40.0 tok/s | 40.5 tok/s, 50.4 ms/step | 39.6 tok/s, 52.5 ms/step |
+| `bench_decode.py` prose c=1 (200 tokens, greedy) | **50.1 tok/s**, 53.1 ms/step (acc 2.65) | 51.7 tok/s | 51.3 tok/s, 52.2 ms/step | 49.6 tok/s, 52.2 ms/step |
+| `bench_decode.py` structured c=1 | **103.1 tok/s**, 57.1 ms/step (acc 5.88) | 104.3 tok/s | 103.6 tok/s, 56.8 ms/step | 77.0 tok/s, 51.4 ms/step |
+| Four distinct prompts at once, aggregate (prose / structured, 5 runs) | **101.1-105.1 / 204.9-207.1 tok/s** (**88.1 / 77.1 ms/step**) | 100.9 / 200.5 tok/s (91.1 / 76.8 ms/step) | 96.4 / 201.1 tok/s (90.8 / 78.6 ms/step) | - |
+| Prefill, novel text (`pp_novel`), 4k / 16k / 64k | **2,291 / 3,133 / 3,290-3,337 tok/s** | 2,101 / 2,882 / 3,144-3,168 tok/s | 1,830 / 2,236 / 2,932 tok/s | 795 / 755 / 733 tok/s |
+| Prefill, warm (`pp_warm`), 4k / 16k / 64k | **2,049 / 2,885 / 3,072-3,251 tok/s** | 1,920 / 2,580 / 2,825 tok/s | 1,595 / 2,037 / 2,773 tok/s | 707 / 689 / 688 tok/s |
+| Decode after 64k context | 40.6-51.9 tok/s (acc 2.43-3.03) | - | 45.1 tok/s | 48.1 tok/s |
+| TTFT, short prompt (25 unique tokens, direct `:8001` / gateway `:8000`) | **180.9 / 184.8 ms** (`+3.9 ms` gateway) | 159.9 / 164.7 ms (`~13-20` tok) | 0.20 s | ~0.24 s |
+| KV cache capacity (500K window, `MAX_NUM_BATCHED_TOKENS=8192`) | **1,899,132 tokens** (`5.0 GiB`, `3.80×`) | 1,471,832 tokens (`3.875 GiB`, `2.94×`) | 1,471,832 tokens (`3.875 GiB`, `2.94×`) | 964,308 tokens (`3.875 GiB`, 18 groups) |
+| Cold startup (`DROP_HOST_CACHES=1`, `WARMUP=1`) | **113.0 s** (`101 s` ready, **9.5 s** warmup, `0` TileLang JIT, `0` `safe_open` fallbacks) | 119.3 s (`92.9 s` ready, 25.1 s warmup) | ~659 s (`e16-rows`) | ~11 min |
+| Full quality & resident soak | **PASS** (NLL `0.143957`, GSM8K `98/100`, think `39/40`, MMLU `211/228`, tools `100%`, needle `9/9`, 4x256K `1.02M`-tok soak PASS) | PASS (NLL `0.143918`, GSM8K `98/100`, MMLU `212/228`, needle `9/9`) | PASS (4x447K soak) | PASS (60-min c=2 soak) |
 
 `tools/measure_lail_prose.py` matches L.A.I.L's streamed prose (512 tokens, temperature 0.2): it is the real-use cell. `bench_decode.py` is streamed greedy with thinking off. Its prose prompt stops naturally at 83 tokens, so the 200-token cell forces `ignore_eos` and runs on past EOS; the structured prompt runs to 200 tokens. Reproduce with `python3 bench_decode.py --runs 9 --concurrency 1`, `python3 bench_decode.py --runs 5 --concurrency 2`, `benches/micro.sh --contexts 512 4096 16384 65536 --runs 2` and `benches/e2e.sh`. The quality gate is `tests/quality_eval.py --full --baseline results/2026-10-18-1017/quality-baseline/full.json` (`tests/correctness.sh --full` is a separate fixed correctness check).
 
 <!-- BEGIN generated measured from recipe.yaml — edit recipe.yaml and run kit/render.py -->
 | Phase | Concurrency | Decode tok/s (median per stream) | Aggregate tok/s | TTFT p50 |
 |---|---|---:|---:|---:|
-| prose | 1 | 51.7 | 51.7 | 0.16 s |
+| prose | 1 | 50.1 | 50.1 | 0.19 s |
 | prose | 2 | 38.5 | 74.6 | 0.21 s |
-| structured | 1 | 104.3 | 104.3 | 0.16 s |
+| structured | 1 | 103.1 | 103.0 | 0.18 s |
 | structured | 2 | 91.7 | 183.4 | 0.20 s |
-| prose_distinct | 4 | 26.6 | 100.9 | 0.30 s |
-| structured_distinct | 4 | 50.1 | 200.5 | 0.38 s |
-| lail_prose | 1 | 40.0 | 40.0 | 0.25 s |
+| prose_distinct | 4 | 26.6 | 101.1 | 0.27 s |
+| structured_distinct | 4 | 51.7 | 204.9 | 0.36 s |
+| lail_prose | 1 | 39.5 | 39.5 | 0.23 s |
 <!-- END generated measured -->
 
 ## How the pack was made

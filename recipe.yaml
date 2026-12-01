@@ -195,13 +195,13 @@ measured:
     conditions: "perf4 stack tip, image dsv41-flash-exl3-sm121:e19-perf4 (sha256:241faff68d20), pack sfxnz/DeepSeek-V4.1-Flash-1017-EXL3 @ 2.7bpw-mcg-hq, 2x DGX Spark GB10 TP=2 with 2,200 MHz clock lock: `DROP_HOST_CACHES=1 SKIP_DOWNLOAD=1 AUDIT=strict ./run.sh`. Cold startup: 101.0 s vLLM (:8001) / 102.0 s gateway (:8000) / 112.95 s total w/ 9.5 s warmup (0 TileLang JIT, 0 safe_open fallbacks; 5.8x faster than e16-rows 659.2 s). KV cache: 5.0 GiB (1,899,132 tokens, +29.0% vs e18-perf3, 3.80x @ 500K; 4x256K 1.02M-token resident soak PASS with min MemAvailable 5.16/5.01 GiB). Cold prefill (pp_novel, :8001): 4K 2,291.4 tok/s (+9.1%), 16K 3,132.9 tok/s (+8.7%), 64K 3,290.3 tok/s (peak 3,336.7 tok/s). Decode: C4 distinct 88.11 ms/step (101.1-105.1 tok/s prose, 204.9-207.1 tok/s structured), C1 40.0-41.0 tok/s L.A.I.L prose (103.1 tok/s structured). Quality: quality_eval --full PASS (nll=0.143957, gsm8k=98/100, gsm8k_think=39/40, mmlu=211/228, needle=9/9, tools=22/22 & 8/8, vision=Red). Audit ok on head, worker, and gateway."
     units: {decode: tok/s per stream (median), aggregate: tok/s, ttft_p50: s}
     rows:
-      - {phase: prose, concurrency: 1, decode: "51.7", aggregate: "51.7", ttft_p50: "0.16", evidence: results/2026-10-19-1017-perf2/FINAL/c1_prose.txt}
+      - {phase: prose, concurrency: 1, decode: "50.1", aggregate: "50.1", ttft_p50: "0.19", evidence: results/2026-12-01-1017-perf4/c1_decode.txt}
       - {phase: prose, concurrency: 2, decode: "38.5", aggregate: "74.6", ttft_p50: "0.21", evidence: results/2026-10-19-1017-perf2/FINAL/c2_prose.txt}
-      - {phase: structured, concurrency: 1, decode: "104.3", aggregate: "104.3", ttft_p50: "0.16", evidence: results/2026-10-19-1017-perf2/FINAL/c1_structured.txt}
+      - {phase: structured, concurrency: 1, decode: "103.1", aggregate: "103.0", ttft_p50: "0.18", evidence: results/2026-12-01-1017-perf4/c1_decode.txt}
       - {phase: structured, concurrency: 2, decode: "91.7", aggregate: "183.4", ttft_p50: "0.20", evidence: results/2026-10-19-1017-perf2/FINAL/c2_structured.txt}
-      - {phase: prose_distinct, concurrency: 4, decode: "26.6", aggregate: "100.9", ttft_p50: "0.30", evidence: results/2026-10-19-1017-perf2/FINAL/c4_distinct.txt}
-      - {phase: structured_distinct, concurrency: 4, decode: "50.1", aggregate: "200.5", ttft_p50: "0.38", evidence: results/2026-10-19-1017-perf2/FINAL/c4_distinct.txt}
-      - {phase: lail_prose, concurrency: 1, decode: "40.0", aggregate: "40.0", ttft_p50: "0.25", evidence: results/2026-10-19-1017-perf2/FINAL/lail.txt}
+      - {phase: prose_distinct, concurrency: 4, decode: "26.6", aggregate: "101.1", ttft_p50: "0.27", evidence: results/2026-12-01-1017-perf4/c4_distinct.txt}
+      - {phase: structured_distinct, concurrency: 4, decode: "51.7", aggregate: "204.9", ttft_p50: "0.36", evidence: results/2026-12-01-1017-perf4/c4_distinct.txt}
+      - {phase: lail_prose, concurrency: 1, decode: "39.5", aggregate: "39.5", ttft_p50: "0.23", evidence: results/2026-12-01-1017-perf4/lail_prose.txt}
 
 links:
   model: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017
