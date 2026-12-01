@@ -1,0 +1,24 @@
+url=http://127.0.0.1:8001/v1/chat/completions model=deepseek-ai/DeepSeek-V4.1-Flash-1017 max_tokens=512 temperature=0.2 runs=6 phase=lail_prose c=1
+run=1 {"ttft_s": 1.3050237856805325, "decode_s": 12.923441919032484, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 257, "lail_tok_s": 39.61792866078288, "recipe_tok_s": 39.54054989386729, "tokens_per_chunk": 1.9922178988326849, "repeat_ratio": 0.0024154589371980675, "collapsed": false, "preview": "The KV cache is the product, not a leftover after util. Once you internalize that, the whole tuning conversation inverts: you stop asking how many tokens per second you can squeeze out of a warm cache and start asking how many *distinct* ca", "acceptance_len": 2.0, "draft_acceptance_rate": 0.2}
+run=2 {"ttft_s": 0.2593901827931404, "decode_s": 13.046610639896244, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 256, "lail_tok_s": 39.24390894553988, "recipe_tok_s": 39.16726068588062, "tokens_per_chunk": 2.0, "repeat_ratio": 0.0024271844660194173, "collapsed": false, "preview": "The KV cache is the product, not a leftover after util. That inversion is the whole game. On a conventional discrete-GPU box you size the cache to whatever VRAM the weights didn't eat, and you treat the remainder as a budget you spend down ", "acceptance_len": 2.003921568627451, "draft_acceptance_rate": 0.2007843137254902}
+run=3 {"ttft_s": 0.21427405718714, "decode_s": 12.276203060988337, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 240, "lail_tok_s": 41.70670666299485, "recipe_tok_s": 41.62524825154369, "tokens_per_chunk": 2.1333333333333333, "repeat_ratio": 0.0024509803921568627, "collapsed": false, "preview": "The scheduler's admission policy is where this becomes visible. When four tabs each hold a 12k-token system prompt and the agent fans out a tool call, the prefill for the shared prefix is amortized across sessions only if the runtime recogn", "acceptance_len": 2.1422594142259417, "draft_acceptance_rate": 0.22845188284518828}
+run=4 {"ttft_s": 0.210863274987787, "decode_s": 12.51545221125707, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 246, "lail_tok_s": 40.90942870921433, "recipe_tok_s": 40.82952748126665, "tokens_per_chunk": 2.0813008130081303, "repeat_ratio": 0.002457002457002457, "collapsed": false, "preview": "The scheduler's admission policy is where this becomes visible. When four tabs each hold a 30k-token system prompt and the agent is asked to patch a function in one of them, the prefill for that request is not 30k tokens of work \u2014 it is a c", "acceptance_len": 2.0857142857142854, "draft_acceptance_rate": 0.21714285714285714}
+run=5 {"ttft_s": 0.25207762513309717, "decode_s": 13.60190639924258, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 267, "lail_tok_s": 37.64178233343163, "recipe_tok_s": 37.56826322731165, "tokens_per_chunk": 1.9176029962546817, "repeat_ratio": 0.002336448598130841, "collapsed": false, "preview": "The KV cache is the product, not a leftover after util. Once you internalize that, the whole scheduling problem inverts: you stop asking \"how many tokens per second can I squeeze out of this box\" and start asking \"which resident contexts ar", "acceptance_len": 1.9285714285714286, "draft_acceptance_rate": 0.18571428571428572}
+run=6 {"ttft_s": 0.20943273976445198, "decode_s": 13.02453511627391, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 262, "lail_tok_s": 39.31042416709873, "recipe_tok_s": 39.233645994897365, "tokens_per_chunk": 1.9541984732824427, "repeat_ratio": 0.002277904328018223, "collapsed": false, "preview": "The scheduler's admission policy is where this becomes visible. When four tabs each hold a 30k-token system prompt and the agent is asked to diff a file, the prefill for tab three is not a fresh cost \u2014 it is a lookup against a resident KV r", "acceptance_len": 1.9616858237547894, "draft_acceptance_rate": 0.19233716475095786}
+natural phase=lail_prose completion_tokens=512 finish_reason=length
+SUMMARY {
+  "phase": "lail_prose",
+  "concurrency": 1,
+  "max_tokens": 512,
+  "temperature": 0.2,
+  "n": 6,
+  "median_lail_tok_s": 39.464176413940805,
+  "median_recipe_tok_s": 39.38709794438233,
+  "median_ttft_s": 0.23317584116011858,
+  "median_completion_tokens": 512.0,
+  "natural_completion_tokens": 512,
+  "natural_finish_reason": "length",
+  "post_eos_fraction": 0.0,
+  "median_acceptance_len": 2.0019607843137255,
+  "median_draft_acceptance_rate": 0.20039215686274509
+}
