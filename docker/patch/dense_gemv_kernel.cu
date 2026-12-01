@@ -351,14 +351,24 @@ __global__ void __launch_bounds__((W + SW) * 32) gemv_kernel(const Params p) {
 
   pdl_wait();  // no-op unless launched as a PDL dependent (y is written after it)
 
-  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  constexpr int MB = (MR + 7) / 8;
+  float acc[MB][4];
+#pragma unroll
+  for (int mb = 0; mb < MB; ++mb) acc[mb][0] = acc[mb][1] = acc[mb][2] = acc[mb][3] = 0.f;
   const int r = lane >> 2, q = lane & 3;
   const int lm_row = ((lane >> 3) & 1) * 8 + (lane & 7);
   const int lm_half = lane >> 4;
   const int sfa_row = r + 8 * (lane & 1);
-  const bool col_live = r < p.M;
-  const uint8_t* xf = s_xf + (col_live ? lane : 0) * 8;
-  const uint8_t* xsr = s_xs + (col_live ? r : 0);
+  bool col_live[MB];
+  const uint8_t* xf[MB];
+  const uint8_t* xsr[MB];
+#pragma unroll
+  for (int mb = 0; mb < MB; ++mb) {
+    const int rm = mb * 8 + r;
+    col_live[mb] = rm < p.M;
+    xf[mb] = s_xf + (col_live[mb] ? (mb * 32 + lane) : 0) * 8;
+    xsr[mb] = s_xs + (col_live[mb] ? rm : 0);
+  }
 
   for (int s = 0; s < nsteps; ++s) {
     if (s < nspan) {  // first tile: wait until every staging warp published span s (acquire)
@@ -378,31 +388,37 @@ __global__ void __launch_bounds__((W + SW) * 32) gemv_kernel(const Params p) {
       uint32_t a[4];
       const int ch = 2 * j + lm_half;
       ldmatrix_x4(a, st + lm_row * KC + ((ch ^ (lm_row & 7)) << 4));
-      uint2 b = *reinterpret_cast<const uint2*>(xf + kb * (MR * 32));
-      uint32_t sfb = xsr[kb * MR];
-      if (!col_live) {  // activation rows >= M: zero B fragment, finite scale
-        b = make_uint2(0, 0);
-        sfb = 127;
-      }
       uint32_t sfa;
       if constexpr (SMODE == COMPACT32) sfa = stp[A_BYTES + j];
       else sfa = stp[A_BYTES + sfa_row * KBS + j];
-      mma_mxf8(acc, a, b.x, b.y, sfa, sfb);
+#pragma unroll
+      for (int mb = 0; mb < MB; ++mb) {
+        uint2 b = *reinterpret_cast<const uint2*>(xf[mb] + kb * (MR * 32));
+        uint32_t sfb = xsr[mb][kb * MR];
+        if (!col_live[mb]) {  // activation rows >= M: zero B fragment, finite scale
+          b = make_uint2(0, 0);
+          sfb = 127;
+        }
+        mma_mxf8(acc[mb], a, b.x, b.y, sfa, sfb);
+      }
     }
     __syncwarp();
     issue(s + S);
     if (span == nspan - 1) {
       const int n0 = (tile0 + gw + ti * GW) * 16;
-      const int m0 = 2 * q, m1 = 2 * q + 1;
-      if (m0 < p.M) {
-        p.y[(size_t)m0 * p.ldy + n0 + r] = __float2bfloat16_rn(acc[0]);
-        p.y[(size_t)m0 * p.ldy + n0 + r + 8] = __float2bfloat16_rn(acc[2]);
+#pragma unroll
+      for (int mb = 0; mb < MB; ++mb) {
+        const int m0 = mb * 8 + 2 * q, m1 = m0 + 1;
+        if (m0 < p.M) {
+          p.y[(size_t)m0 * p.ldy + n0 + r] = __float2bfloat16_rn(acc[mb][0]);
+          p.y[(size_t)m0 * p.ldy + n0 + r + 8] = __float2bfloat16_rn(acc[mb][2]);
+        }
+        if (m1 < p.M) {
+          p.y[(size_t)m1 * p.ldy + n0 + r] = __float2bfloat16_rn(acc[mb][1]);
+          p.y[(size_t)m1 * p.ldy + n0 + r + 8] = __float2bfloat16_rn(acc[mb][3]);
+        }
+        acc[mb][0] = acc[mb][1] = acc[mb][2] = acc[mb][3] = 0.f;
       }
-      if (m1 < p.M) {
-        p.y[(size_t)m1 * p.ldy + n0 + r] = __float2bfloat16_rn(acc[1]);
-        p.y[(size_t)m1 * p.ldy + n0 + r + 8] = __float2bfloat16_rn(acc[3]);
-      }
-      acc[0] = acc[1] = acc[2] = acc[3] = 0.f;
     }
   }
   cp_async_wait<0>();
@@ -425,8 +441,10 @@ bool ensure_smem_attr(int smem) {
   static int hwm = 0;
   if (smem <= hwm) return true;
   if (cudaFuncSetAttribute(gemv_kernel<W, S, KC, SMODE, IN_MODE, MR>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                           smem) != cudaSuccess)
+                           smem) != cudaSuccess) {
+    (void)cudaGetLastError();
     return false;
+  }
   hwm = smem;
   return true;
 }
@@ -491,6 +509,13 @@ static const Entry kTable[] = {
     DSV41_GEMV_BOTH_INPUTS(2, 2, 512, COMPACT32, 4),   // K 6144 / 15360, M <= 4
     DSV41_GEMV_BOTH_INPUTS(2, 2, 512, COMPACT32, 8),   // K 6144, M <= 8
     DSV41_GEMV_BOTH_INPUTS(3, 2, 512, TILE, 8),        // lm_head (per-row scales)
+    // C4 decode + short-prompt M <= 16 / M <= 20 configs (MB=2/3 multi-n8 reuse of same weight stream):
+    DSV41_GEMV_BOTH_INPUTS(1, 2, 512, COMPACT32, 16),  // K 5120, M <= 16 (98.75 KiB smem, same KC=512 wscale)
+    DSV41_GEMV_BOTH_INPUTS(2, 2, 512, COMPACT32, 16),  // K 4096, M <= 16 (98.5 KiB smem)
+    DSV41_GEMV_BOTH_INPUTS(2, 2, 640, COMPACT32, 16),  // K 1280, M <= 16
+    DSV41_GEMV_BOTH_INPUTS(2, 2, 640, COMPACT32, 20),  // K 1280, M <= 20
+    DSV41_GEMV_BOTH_INPUTS(4, 2, 384, COMPACT32, 16),  // K 1152, M <= 16
+    DSV41_GEMV_BOTH_INPUTS(4, 2, 384, COMPACT32, 20),  // K 1152, M <= 20
 };
 #undef DSV41_GEMV_BOTH_INPUTS
 

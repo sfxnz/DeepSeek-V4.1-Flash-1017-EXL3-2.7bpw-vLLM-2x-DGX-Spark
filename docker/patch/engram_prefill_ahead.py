@@ -126,6 +126,12 @@ def direct_aio(env=None) -> bool:
     return (env.get("DSV41_ENGRAM_PREFILL_DIRECT", "") or "1") == "1"
 
 
+def async_chunk0(env=None) -> bool:
+    """Overlap uncovered (chunk-0) Engram AIO gather per table with Layers 0..13."""
+    env = os.environ if env is None else env
+    return (env.get("DSV41_ENGRAM_ASYNC_CHUNK0", "") or "1") == "1"
+
+
 def cpus(env=None) -> set | None:
     """CPU set for the gather threads ("0-4,10-14"); None = no pinning."""
     env = os.environ if env is None else env
@@ -375,6 +381,14 @@ class Gather:
         self.direct_align = max_align
         self.direct_ready = True
 
+    def submit_table(self, t: int, hash_ptr: int, runs, out_ptr: int, cancel=None) -> list:
+        """Submit all blocks for a single table `t` to the gather pool."""
+        return [
+            self.pool.submit(self._one, t, b0, min(b, b0 + TOK_BLOCK), flags, hash_ptr, out_ptr, cancel)
+            for a, b, flags in runs
+            for b0 in range(a, b, TOK_BLOCK)
+        ]
+
     def run(self, hash_ptr: int, runs, outs, cancel=None) -> list:
         """runs: [(a, b, flags)] token ranges; outs: one output address per table.
 
@@ -623,6 +637,55 @@ class Ahead:
         self.census = census_on(env)
         self.mib = len(tables) * self.cap * self.lh * self.dim * 2 / 2**20
         self.last_ahead = 0  # rows of the last stage() call staged from the read-ahead
+        self.async_c0 = async_chunk0(env)
+        self._pending: list = [None] * len(stager.engrams)
+        if self.async_c0:
+            for t, engram in enumerate(stager.engrams):
+                if not getattr(engram, "_dsv41_c0_wrapped", False):
+                    orig_embed = engram.embed
+
+                    def _make_embed(idx, orig, mod):
+                        def _embed(hash_ids):
+                            self.finish_table(idx, mod)
+                            return orig(hash_ids)
+
+                        return _embed
+
+                    engram.embed = _make_embed(t, orig_embed, engram)
+                    engram._dsv41_c0_wrapped = True
+
+    def finish_table(self, t: int, engram) -> None:
+        """Wait for deferred chunk-0 gather of table `t` and enqueue its H2D copy."""
+        p = self._pending[t]
+        if p is None:
+            return
+        self._pending[t] = None
+        futs, runs, host_ref, buf, n = p
+        err = None
+        for f in futs:
+            try:
+                f.result()
+            except Exception as exc:  # noqa: BLE001
+                err = err or exc
+        dest = engram._staged_rows_for_ubatch()
+        if err is not None:
+            _disarm(err)
+            buf[:n].copy_(_stock_rows(engram, host_ref, self.lh, self.dim))
+            dest[:n].copy_(buf[:n], non_blocking=True)
+            return
+        for a, b, _ in runs:
+            dest[a:b].copy_(buf[a:b], non_blocking=True)
+
+    def _drain_pending(self) -> None:
+        """Drain any unconsumed deferred chunk-0 futures before reusing host buffers."""
+        for t, p in enumerate(self._pending):
+            if p is not None:
+                self._pending[t] = None
+                for f in p[0]:
+                    try:
+                        f.result()
+                    except Exception:  # noqa: BLE001
+                        pass
 
     def _qsl(self, nq: int):
         if self.qsl_host is None or self.qsl_host.shape[0] < nq:
@@ -650,6 +713,7 @@ class Ahead:
     def stage(self, st, input_ids, positions, query_start_loc, lookback, n, batch, mask) -> int:
         """The stock stage() for one prefill-size batch, with read-ahead rows where they match."""
         torch = self.torch
+        self._drain_pending()
         t0 = time.perf_counter()
         # Stock hash + DtoH + sync (engram_stage_fast STAGE_FAST), plus the batch's
         # query_start_loc in the same sync.
@@ -674,29 +738,48 @@ class Ahead:
         t1 = time.perf_counter()
         covered, runs, wait_ms, job_ms = self.core.consume(batch, host.numpy(), qsl, n)
         t2 = time.perf_counter()
-        if runs:
-            self.gather.run(host.data_ptr(), runs, [b.data_ptr() for b in st.rows_host])
-        t3 = time.perf_counter()
-        if _STATE["verify_left"] > 0 and not self.verify(st, host, n, covered):
-            # Refill the whole step from the stock gather (the lever is now off).
-            for engram, buf in zip(st.engrams, st.rows_host):
-                buf[:n].copy_(_stock_rows(engram, host, self.lh, self.dim))
-            covered, runs = [], [(0, n, FLAG_NOWAIT)]
-        for t, (engram, buf) in enumerate(zip(st.engrams, st.rows_host)):
-            dest = engram._staged_rows_for_ubatch()
-            for a, b, s in covered:
-                dest[a:b].copy_(self.pf_rows[t][s : s + b - a], non_blocking=True)
-            for a, b, _ in runs:
-                dest[a:b].copy_(buf[a:b], non_blocking=True)
-        self.h2d_done.record()
+        defer = (
+            self.async_c0
+            and bool(runs)
+            and _STATE["verify_left"] <= 0
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        if defer:
+            for t, engram in enumerate(st.engrams):
+                if covered:
+                    dest = engram._staged_rows_for_ubatch()
+                    for a, b, s in covered:
+                        dest[a:b].copy_(self.pf_rows[t][s : s + b - a], non_blocking=True)
+            self.h2d_done.record()
+            # Submit Table 0 (Layer 1) before Table 1 (Layer 14) so FIFO pool serves Layer 1 first.
+            for t, (engram, buf) in enumerate(zip(st.engrams, st.rows_host)):
+                futs = self.gather.submit_table(t, host.data_ptr(), runs, buf.data_ptr())
+                self._pending[t] = (futs, runs, host, buf, n)
+            t3 = time.perf_counter()
+        else:
+            if runs:
+                self.gather.run(host.data_ptr(), runs, [b.data_ptr() for b in st.rows_host])
+            t3 = time.perf_counter()
+            if _STATE["verify_left"] > 0 and not self.verify(st, host, n, covered):
+                # Refill the whole step from the stock gather (the lever is now off).
+                for engram, buf in zip(st.engrams, st.rows_host):
+                    buf[:n].copy_(_stock_rows(engram, host, self.lh, self.dim))
+                covered, runs = [], [(0, n, FLAG_NOWAIT)]
+            for t, (engram, buf) in enumerate(zip(st.engrams, st.rows_host)):
+                dest = engram._staged_rows_for_ubatch()
+                for a, b, s in covered:
+                    dest[a:b].copy_(self.pf_rows[t][s : s + b - a], non_blocking=True)
+                for a, b, _ in runs:
+                    dest[a:b].copy_(buf[a:b], non_blocking=True)
+            self.h2d_done.record()
         st.num_staged = n
         self.last_ahead = ahead = sum(b - a for a, b, _ in covered)
         if self.census and any(bool(x) for x in batch.is_prefilling_np[: int(batch.num_reqs)]):
             print(
                 "[prefill-ahead] n=%d ahead=%d sync=%d wait=%.1fms gather=%.1fms stage=%.1fms "
-                "hash_sync=%.1fms job=%.1fms"
+                "hash_sync=%.1fms job=%.1fms%s"
                 % (n, ahead, n - ahead, wait_ms, 1e3 * (t3 - t2), 1e3 * (time.perf_counter() - t0),
-                   1e3 * (t1 - t0), job_ms),
+                   1e3 * (t1 - t0), job_ms, " async_c0=1" if defer else ""),
                 flush=True,
             )
         return n
@@ -727,6 +810,7 @@ class Ahead:
         return True
 
     def close(self) -> None:
+        self._drain_pending()
         try:
             self.core.drop()
         except Exception:  # noqa: BLE001 - a broken job is dropped with the lever
@@ -737,6 +821,8 @@ def _make_stage(orig_stage, torch, image_sentinel_mask):
     @torch.inference_mode()
     def stage(self, input_ids, positions, query_start_loc, lookback_token_ids, num_tokens):
         pa = getattr(self, "_eng_pa", None)
+        if pa is not None:
+            pa._drain_pending()
         n = min(int(num_tokens), self.max_tokens)
         cur = getattr(self, "_pa_cur", None)
         batch = cur[0] if cur is not None else None

@@ -96,7 +96,7 @@ class PlanChunksAndSafetyTests(unittest.TestCase):
             self.assertEqual(w_end % OD.ALIGN, 0)
             self.assertLessEqual(w_end - w_start, 16384)
 
-    def test_engram_shard_raises_unsupported_for_safe_open_fallback(self) -> None:
+    def test_engram_shard_filters_engram_and_big_tensor_gets_own_chunk(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "eng.safetensors"
             _write_raw_safetensors(
@@ -106,27 +106,19 @@ class PlanChunksAndSafetyTests(unittest.TestCase):
                     ("layers.1.engram.q_weight", "U8", [16], b"\x02" * 16),
                 ],
             )
-            bufs = [mmap.mmap(-1, 65536), mmap.mmap(-1, 65536)]
-            addrs = [ctypes.addressof(ctypes.c_char.from_buffer(b)) for b in bufs]
-            try:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    with self.assertRaises(OD._ODirectUnsupported):
-                        list(
-                            OD.iter_shard_odirect(
-                                str(p),
-                                bufs,
-                                addrs,
-                                pool,
-                                engram_disk=True,
-                                should_skip=lambda n, ids: False,
-                                local_expert_ids=None,
-                                dtype_map={"U8": "u8"},
-                                win_size=65536,
-                            )
-                        )
-            finally:
-                for b in bufs:
-                    b.close()
+            data_base, has_engram, entries = OD.parse_safetensors_header(str(p))
+            self.assertTrue(has_engram)
+            non_eng = [e for e in entries if not e[0].endswith(OD.ENGRAM_SUFFIXES)]
+            self.assertEqual([e[0] for e in non_eng], ["layers.1.engram.q_weight"])
+            # Big tensor > win_size gets its own aligned chunk instead of raising.
+            big_entries = [
+                ("a", "U8", [4096], 0, 4096),
+                ("embed.weight", "U8", [32768], 4096, 36864),
+                ("b", "U8", [4096], 36864, 40960),
+            ]
+            chunks = OD._plan_chunks(data_base=128, entries=big_entries, file_size=128 + 40960, win_size=16384)
+            self.assertEqual(len(chunks), 3)
+            self.assertEqual([e[0] for e in chunks[1][2]], ["embed.weight"])
 
 
 if __name__ == "__main__":

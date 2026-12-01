@@ -227,3 +227,147 @@ extern "C" __global__ void __launch_bounds__(32)
   }
   if (lane < 16) comb_mix[(size_t)tok * 16 + lane] = cm;
 }
+
+// Standalone mhc_post (for Engram layers 1 & 14 and final aux/output post): grid (T,), block (256,).
+extern "C" __global__ void __launch_bounds__(256, 3)
+    mhc_prefill_post_only(const float* __restrict__ comb_prev, const float* __restrict__ post_prev,
+                          const u16* __restrict__ resid_prev, const u16* __restrict__ xin,
+                          u16* __restrict__ resid_out) {
+  const int tok = blockIdx.x;
+  const int lt = threadIdx.x;
+
+  const float4 a0 = *(const float4*)(comb_prev + (size_t)tok * 16 + 0);
+  const float4 a1 = *(const float4*)(comb_prev + (size_t)tok * 16 + 4);
+  const float4 a2 = *(const float4*)(comb_prev + (size_t)tok * 16 + 8);
+  const float4 a3 = *(const float4*)(comb_prev + (size_t)tok * 16 + 12);
+  const float4 cc = *(const float4*)(post_prev + (size_t)tok * 4);
+  const float a[4][4] = {{a0.x, a0.y, a0.z, a0.w}, {a1.x, a1.y, a1.z, a1.w},
+                         {a2.x, a2.y, a2.z, a2.w}, {a3.x, a3.y, a3.z, a3.w}};
+  const float c[4] = {cc.x, cc.y, cc.z, cc.w};
+
+  const u16* rp = resid_prev + (size_t)tok * 4 * NORM_H;
+  const u16* xp = xin + (size_t)tok * NORM_H;
+  u16* ro = resid_out + (size_t)tok * 4 * NORM_H;
+
+#pragma unroll
+  for (int q = 0; q < 5; ++q) {
+    const int p = 4 * (lt + 256 * q);
+    const uint2 dv = *(const uint2*)(xp + p);
+    const float d[4] = {bf16_lo(dv.x), bf16_hi(dv.x), bf16_lo(dv.y), bf16_hi(dv.y)};
+    float b[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint2 bv = *(const uint2*)(rp + i * NORM_H + p);
+      b[i][0] = bf16_lo(bv.x);
+      b[i][1] = bf16_hi(bv.x);
+      b[i][2] = bf16_lo(bv.y);
+      b[i][3] = bf16_hi(bv.y);
+    }
+#pragma unroll
+    for (int o = 0; o < 4; ++o) {
+      float v[4];
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        float acc = __fmaf_rn(c[o], d[e], __fmul_rn(a[0][o], b[0][e]));
+#pragma unroll
+        for (int i = 1; i < 4; ++i) acc = __fmaf_rn(a[i][o], b[i][e], acc);
+        v[e] = acc;
+      }
+      *(uint2*)(ro + o * NORM_H + p) = make_uint2(bf16x2_rn(v[0], v[1]), bf16x2_rn(v[2], v[3]));
+    }
+  }
+}
+
+// Standalone layer_input RMSNorm half of mhc_pre_delayed (for Layer 0 and Engram layers 1 & 14):
+// grid (T,), block (256,). Eliminates all remaining TileLang mhc_pre_big_fuse_with_norm JIT in prefill.
+extern "C" __global__ void __launch_bounds__(256, 3)
+    mhc_prefill_li_only(const u16* __restrict__ resid_in, const float* __restrict__ pre_mix_in,
+                        const u16* __restrict__ norm_w, u16* __restrict__ layer_input,
+                        const float norm_eps) {
+  __shared__ __align__(16) u16 rounded_s[NORM_H];
+  __shared__ float part_s[64];
+  __shared__ float rsqrt_s;
+
+  const int tok = blockIdx.x;
+  const int lt = threadIdx.x;
+
+  float pre[4] = {1.f, 0.f, 0.f, 0.f};
+  if (pre_mix_in != nullptr) {
+    const float4 pm = *(const float4*)(pre_mix_in + (size_t)tok * 4);
+    pre[0] = pm.x; pre[1] = pm.y; pre[2] = pm.z; pre[3] = pm.w;
+  }
+
+  uint2 wv[5];
+#pragma unroll
+  for (int q = 0; q < 5; ++q) wv[q] = ldcg_u2(norm_w + 4 * (lt + 256 * q));
+
+  const u16* ri = resid_in + (size_t)tok * 4 * NORM_H;
+#pragma unroll
+  for (int q = 0; q < 5; ++q) {
+    const int p = 4 * (lt + 256 * q);
+    uint2 xv[4];
+#pragma unroll
+    for (int hc = 0; hc < 4; ++hc) xv[hc] = *(const uint2*)(ri + hc * NORM_H + p);
+    float ol[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      float acc = 0.f;
+#pragma unroll
+      for (int hc = 0; hc < 4; ++hc) {
+        const u32 w = (e < 2) ? xv[hc].x : xv[hc].y;
+        acc = __fmaf_rn(pre[hc], (e & 1) ? bf16_hi(w) : bf16_lo(w), acc);
+      }
+      ol[e] = acc;
+    }
+    *(uint2*)(rounded_s + p) = make_uint2(bf16x2_rn(ol[0], ol[1]), bf16x2_rn(ol[2], ol[3]));
+  }
+  __syncthreads();
+
+  if (lt < 64) {
+    float acc[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.f;
+#pragma unroll
+    for (int hb = 0; hb < 5; ++hb) {
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const uint4 v = *(const uint4*)(rounded_s + hb * 1024 + half * 512 + lt * 8);
+        const u32 w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const float f = (e & 1) ? bf16_hi(w[e >> 1]) : bf16_lo(w[e >> 1]);
+          acc[half * 8 + e] = __fmaf_rn(f, f, acc[half * 8 + e]);
+        }
+      }
+    }
+    float sq = 0.f;
+#pragma unroll
+    for (int rv = 0; rv < 16; ++rv) sq = __fadd_rn(sq, acc[(rv & 1) * 8 + (rv >> 1)]);
+    part_s[lt] = sq;
+  }
+  __syncthreads();
+
+  if (lt < 32) {
+    float y = __fadd_rn(part_s[lt], part_s[lt + 32]);
+    y = __fadd_rn(y, __shfl_xor_sync(0xffffffffu, y, 16));
+    y = __fadd_rn(y, __shfl_xor_sync(0xffffffffu, y, 8));
+    y = __fadd_rn(y, __shfl_xor_sync(0xffffffffu, y, 4));
+    y = __fadd_rn(y, __shfl_xor_sync(0xffffffffu, y, 2));
+    y = __fadd_rn(y, __shfl_xor_sync(0xffffffffu, y, 1));
+    if (lt == 0) rsqrt_s = rsqrtf(__fadd_rn(__fdiv_rn(y, (float)NORM_H), norm_eps));
+  }
+  __syncthreads();
+
+  const float r = rsqrt_s;
+  u16* lo = layer_input + (size_t)tok * NORM_H;
+#pragma unroll
+  for (int q = 0; q < 5; ++q) {
+    const int p = 4 * (lt + 256 * q);
+    const uint2 rv = *(const uint2*)(rounded_s + p);
+    const float o0 = __fmul_rn(__fmul_rn(bf16_lo(rv.x), r), bf16_lo(wv[q].x));
+    const float o1 = __fmul_rn(__fmul_rn(bf16_hi(rv.x), r), bf16_hi(wv[q].x));
+    const float o2 = __fmul_rn(__fmul_rn(bf16_lo(rv.y), r), bf16_lo(wv[q].y));
+    const float o3 = __fmul_rn(__fmul_rn(bf16_hi(rv.y), r), bf16_hi(wv[q].y));
+    *(uint2*)(lo + p) = make_uint2(bf16x2_rn(o0, o1), bf16x2_rn(o2, o3));
+  }
+}

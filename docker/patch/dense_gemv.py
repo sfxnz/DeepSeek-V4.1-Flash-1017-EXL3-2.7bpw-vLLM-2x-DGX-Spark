@@ -57,7 +57,7 @@ ENV_SHAPES = "DSV41_DENSE_GEMV_SHAPES"
 ENV_DG = "DSV41_DENSE_DG_SMALLM"
 PREBUILT_ROOT = Path("/opt/dsv41-dense-gemv")
 MODULE_PREFIX = "dsv41_dense_gemv_"
-MAX_M = 8
+MAX_M = 20
 # Launch as a PDL dependent? Measured (seqbench.py, 8-layer dense chain in one graph):
 # no gain (M=4: 324.7 us/layer with PDL vs 323.9 without), so off.
 PDL = False
@@ -70,13 +70,13 @@ LOG_DISARMED = ("; b12x stays", "; fp8_einsum stays")
 # (K, N) per rank at TP=2 -> (name, KC, scale mode, ((max_m, W, S, MR), ...)).
 # Scale mode 0 = one scale per 32 rows, 1 = per-row (lm_head pack). Each tuple
 # is a kernel config compiled into dense_gemv_kernel.cu (kTable); picked from
-# the cold sweeps in results/2026-09-25-kernels/dense-gemv (best per M bucket).
+# cold sweeps (M<=8 from perf1, M<=16/20 from perf4 C4 decode sweep).
 CONFIGS = {
-    (5120, 1792): ("qkv_a", 512, 0, ((4, 4, 2, 4), (8, 3, 2, 8))),
-    (1280, 16384): ("wq_b", 640, 0, ((8, 2, 2, 8),)),
-    (4096, 5120): ("wo_b", 512, 0, ((4, 4, 2, 4), (8, 4, 2, 8))),
-    (5120, 2304): ("shared_gate_up", 512, 0, ((4, 2, 2, 4), (8, 2, 2, 8))),
-    (1152, 5120): ("shared_down", 384, 0, ((8, 4, 2, 8),)),
+    (5120, 1792): ("qkv_a", 512, 0, ((4, 4, 2, 4), (8, 3, 2, 8), (16, 1, 2, 16))),
+    (1280, 16384): ("wq_b", 640, 0, ((8, 2, 2, 8), (16, 2, 2, 16), (20, 2, 2, 20))),
+    (4096, 5120): ("wo_b", 512, 0, ((4, 4, 2, 4), (8, 4, 2, 8), (16, 2, 2, 16))),
+    (5120, 2304): ("shared_gate_up", 512, 0, ((4, 2, 2, 4), (8, 2, 2, 8), (16, 1, 2, 16))),
+    (1152, 5120): ("shared_down", 384, 0, ((8, 4, 2, 8), (16, 4, 2, 16), (20, 4, 2, 20))),
     (6144, 25600): ("engram_wkv", 512, 0, ((4, 2, 2, 4), (8, 2, 2, 8))),
     (15360, 5120): ("main_proj", 512, 0, ((4, 2, 2, 4),)),
     (5120, 64640): ("lm_head", 512, 1, ((8, 3, 2, 8),)),
@@ -85,7 +85,8 @@ DEFAULT_SHAPES = ",".join(f"{k}x{n}" for k, n in CONFIGS)
 # o_proj wo_a: 4 groups x [1024, 4096] per rank, grouped GEMV on the DeepGEMM-layout
 # activation from fused_inv_rope_fp8_quant (same KC/buckets as wo_b: K = 4096).
 WOA_GROUPS, WOA_D, WOA_K = 4, 1024, 4096
-WOA_CONFIG = ("wo_a", 512, 0, ((4, 4, 2, 4), (8, 4, 2, 8)))
+WOA_CONFIG = ("wo_a", 512, 0, ((4, 4, 2, 4), (8, 4, 2, 8), (16, 2, 2, 16)))
+WOA_MAX_M = max(b[0] for b in WOA_CONFIG[3])
 
 REL = Path("model_executor/kernels/linear/mxfp8/flashinfer.py")
 
@@ -368,16 +369,27 @@ def _run(armed: _Armed, layer, x2d=None, q=None, s=None):
     return y
 
 
+def _selftest_ms(plans: list) -> list[int]:
+    """Bucket boundary + partial-tail M values (1 plus lo/hi of every bucket)."""
+    ms, prev = {1}, 0
+    for max_m, *_ in plans:
+        if prev + 1 <= max_m:
+            ms.add(prev + 1)
+        ms.add(max_m)
+        prev = max_m
+    return sorted(ms)
+
+
 def _selftest(ref_bf16, ref_quant, layer, armed: _Armed, full: bool) -> str:
-    """Bitwise vs the stock b12x path; raises on any difference. full: M 1..8 x 3
-    distributions + CUDA-graph replay; else M = 1, 4, 8 on one distribution."""
+    """Bitwise vs the stock b12x path; raises on any difference. full: bucket boundaries x 3
+    distributions + CUDA-graph replay; else M = 1, 4, max on one distribution."""
     import torch
     from vllm.model_executor.layers.quantization.utils.mxfp8_utils import mxfp8_e4m3_quantize
 
     n, k = (int(d) for d in layer.weight.shape)
     dev = layer.weight.device
     gen = torch.Generator(device=dev).manual_seed(20260925 + n + k)
-    ms = [m for m in range(1, MAX_M + 1) if armed.plan(m) is not None]
+    ms = _selftest_ms(armed.plans)
     if not full:
         ms = sorted({ms[0], min(4, ms[-1]), ms[-1]})
     dists = ("normal", "lognormal", "outlier") if full else ("normal",)
@@ -567,7 +579,7 @@ def _woa_run(armed: _Armed, wo_a, x8, xs, z) -> bool:
 
 
 def _woa_selftest(armed: _Armed, wo_a, weight_scale, recipe) -> str:
-    """M 1..8 x 3 distributions of the serve's own producer vs fp8_einsum, bitwise."""
+    """M 1..max_bucket x 3 distributions of the serve's own producer vs fp8_einsum, bitwise."""
     import torch
     from vllm.models.deepseek_v4.common.ops.fused_inv_rope_fp8_quant import fused_inv_rope_fp8_quant
     from vllm.utils.deep_gemm import fp8_einsum
@@ -577,8 +589,9 @@ def _woa_selftest(armed: _Armed, wo_a, weight_scale, recipe) -> str:
     gen = torch.Generator(device=dev).manual_seed(20260925)
     cos_sin = torch.randn(4096, 64, generator=gen, device=dev, dtype=torch.float32)
     heads = k // 512  # heads per group (head_dim 512)
+    ms = _selftest_ms(armed.plans)
     for dist in ("normal", "lognormal", "outlier"):
-        for m in range(1, MAX_M + 1):
+        for m in ms:
             o = torch.randn(m, g * heads, 512, generator=gen, device=dev)
             if dist == "lognormal":
                 o = o * torch.exp(1.5 * torch.randn(m, g * heads, 512, generator=gen, device=dev))
@@ -595,7 +608,7 @@ def _woa_selftest(armed: _Armed, wo_a, weight_scale, recipe) -> str:
                 raise RuntimeError(f"no bucket for M={m}")
             if not torch.equal(got.view(torch.int16), ref.view(torch.int16)):
                 raise RuntimeError(f"M={m} {dist}: not bitwise equal to fp8_einsum")
-    return "M=1..8 x 3 dist bitwise vs fp8_einsum"
+    return f"M={ms[0]}..{ms[-1]} ({len(ms)} pts) x 3 dist bitwise vs fp8_einsum"
 
 
 def _woa_arm(wo_a, x8, xs, weight_scale, z, recipe):
@@ -655,7 +668,7 @@ def woa_apply(wo_a, x8, xs, weight_scale, z, recipe) -> bool:
     if st is False:
         return False
     m = x8.shape[0]
-    if not 0 < m <= MAX_M:
+    if not 0 < m <= WOA_MAX_M:
         return False
     if st is None:
         try:
