@@ -490,9 +490,20 @@ maybe_drop_caches() {
 ensure_image() {
   log "Ensuring image $IMAGE"
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
-    echo "Image $IMAGE not found. Build docker/Dockerfile from this repo first:" >&2
-    echo "  docker build -f docker/Dockerfile -t $IMAGE docker" >&2
-    exit 1
+    if [[ "${AUTO_BUILD_IMAGE:-1}" == "1" && "${ROLE:-}" != "worker" && -f "$SCRIPT_DIR/docker/Dockerfile" ]]; then
+      if [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e19-perf4" && -f "$SCRIPT_DIR/docker/Dockerfile.e19" ]] \
+        && docker image inspect "dsv41-flash-exl3-sm121:e18-perf3" >/dev/null 2>&1; then
+        log "Building $IMAGE (layered on e18-perf3 via docker/Dockerfile.e19)"
+        docker build --memory 24g --memory-swap 24g -f "$SCRIPT_DIR/docker/Dockerfile.e19" -t "$IMAGE" "$SCRIPT_DIR/docker"
+      else
+        log "Building $IMAGE from docker/Dockerfile (first run only)"
+        docker build --memory 24g --memory-swap 24g -f "$SCRIPT_DIR/docker/Dockerfile" -t "$IMAGE" "$SCRIPT_DIR/docker"
+      fi
+    else
+      echo "Image $IMAGE not found. Build docker/Dockerfile from this repo first:" >&2
+      echo "  docker build -f docker/Dockerfile -t $IMAGE docker" >&2
+      exit 1
+    fi
   fi
   if ! docker image inspect -f '{{json .Config.Labels}}' "$IMAGE" 2>/dev/null | grep -q '"dsv41.recipe.patches"'; then
     echo "WARNING: $IMAGE has no dsv41.recipe.patches label: not built from this repo's docker/Dockerfile, or built before the label existed. Rebuild: docker build -f docker/Dockerfile -t $IMAGE docker" >&2
@@ -1060,6 +1071,10 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
     ensure_image
     ensure_weights
     ensure_gateway
+    if [[ "${AUTO_BUILD_IMAGE:-1}" == "1" ]] && ! ssh -o BatchMode=yes "$WORKER_HOST" docker image inspect "$IMAGE" >/dev/null 2>&1; then
+      log "Syncing $IMAGE to $WORKER_HOST (first run only)"
+      docker save "$IMAGE" | ssh "$WORKER_HOST" docker load
+    fi
     scp -q "$0" "${WORKER_HOST}:/tmp/dsv41-exl3-run.sh"
     log "Preflight $WORKER_HOST"
     if ! ssh "$WORKER_HOST" "$worker_env PREFLIGHT_ONLY=1 bash /tmp/dsv41-exl3-run.sh"; then
