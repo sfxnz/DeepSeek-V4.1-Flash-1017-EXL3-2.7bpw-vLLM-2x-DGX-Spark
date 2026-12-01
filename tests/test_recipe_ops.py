@@ -74,9 +74,9 @@ def _load_tool(rel: str, name: str):
 HUB_MODEL = "sfxnz/DeepSeek-V4.1-Flash-1017-EXL3"
 HUB_REV = "2.7bpw-mcg-hq"
 SERVED_NAME = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-IMAGE_TAG = "dsv41-flash-exl3-sm121:e18-perf3"
-PROMOTED_BOOT = "results/2026-11-30-1017-perf3/boot.sh"  # perf3 defaults; 2026-10-19-1017-c4/boot.sh is perf2 history
-RELEASE_KV_CACHE_MEMORY = "4160749568"  # 3.875 GiB, boot D1; the 4-session defaults keep it
+IMAGE_TAG = "dsv41-flash-exl3-sm121:e19-perf4"
+PROMOTED_BOOT = "results/2026-12-01-1017-perf4/boot.sh"  # perf4 defaults; 2026-11-30-1017-perf3/boot.sh is perf3 history
+RELEASE_KV_CACHE_MEMORY = "5368709120"  # 5.0 GiB (1.90M KV tokens, reclaimed from resource_tracker)
 HUB_DIRNAME = "models--sfxnz--DeepSeek-V4.1-Flash-1017-EXL3"
 HUB_PACK_URL = "https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3"
 DEFAULTS_BEGIN = (
@@ -304,7 +304,7 @@ class EnvForwardingTests(unittest.TestCase):
         self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
         for role in ("head", "worker"):
             env = container_env(res[role])
-            self.assertEqual(env["NCCL_CROSS_NIC"], "1", role)
+            self.assertEqual(env["NCCL_CROSS_NIC"], "0", role)
             self.assertNotIn("NCCL_IB_MERGE_NICS", env, role)
         res = dry_run(HCA="rocep1s0f1,roceP2p1s0f1", NCCL_CROSS_NIC="0", NCCL_IB_MERGE_NICS="0")
         self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
