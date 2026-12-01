@@ -107,9 +107,9 @@ class RowsCudaPatchTests(unittest.TestCase):
 
     def test_constants_and_control_words(self) -> None:
         r, p = self.rows, self.patched
-        self.assertEqual((r.WIDE_ROWS, r.WIDE_CAP), (24, 144))
-        self.assertIn("constexpr int P2B_WIDE_ROWS = 24;", p)
-        self.assertIn("constexpr int P2B_WIDE_CAP = 144;", p)
+        self.assertEqual((r.WIDE_ROWS, r.WIDE_CAP), (32, 192))
+        self.assertIn("constexpr int P2B_WIDE_ROWS = 32;", p)
+        self.assertIn("constexpr int P2B_WIDE_CAP = 192;", p)
         self.assertIn("constexpr int P2B_DFW_ACT = P2B_DF_READY + P2B_WIDE_CAP;", p)
         self.assertIn("return P2B_DFW_ACT + P2B_WIDE_CAP * (inter / 128);", p)
         self.assertIn("return m * e > P2B_SORT_CAP && m * e <= P2B_WIDE_CAP && p2b_dfw_ctl_words(inter) <= m * hidden;", p)
@@ -141,7 +141,7 @@ class RowsCudaPatchTests(unittest.TestCase):
         self.assertEqual(p.count("cudaLaunchCooperativeKernel("), 1)
         host = p[p.index("at::Tensor p2b_fused_moe_cuda(") :]
         self.assertIn("x.size(0) >= 1 && x.size(0) <= P2B_WIDE_ROWS &&", host)
-        self.assertIn('"fused MoE requires 1-24 input rows whose hidden width', host)
+        self.assertIn('"fused MoE requires 1-32 input rows whose hidden width', host)
         self.assertNotIn("x.size(0) <= 8", host)
         flag = _block(host, "    const bool df = ", ";\n")
         self.assertIn("p2b_dfw_rows_ok(m, e, hidden, inter)", flag)
@@ -157,7 +157,7 @@ class RowsCudaPatchTests(unittest.TestCase):
         kb = _load("widen_p2b_kbits")
         b = kb.patch_bindings(b)
         out = r.patch_bindings(b)
-        self.assertIn('m.attr("P2B_WIDE_ROWS") = 24;', out)
+        self.assertIn('m.attr("P2B_WIDE_ROWS") = 32;', out)
         self.assertEqual(r.patch_bindings(out), out)
         self.assertIn('m.def("exl3_moe_kmix"', out)
         with self.assertRaises(SystemExit):

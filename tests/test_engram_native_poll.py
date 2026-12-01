@@ -342,7 +342,8 @@ class ModuleTests(unittest.TestCase):
         # the poll module is imported only behind the knob; the per-table loop is the off path
         self.assertIn('if (os.environ.get("DSV41_ENGRAM_NATIVE_POLL", "0") or "0") == "1":\n'
                       "            import engram_native_poll", stage)
-        self.assertIn("in (self.tables if polled is None else ()):", stage)
+        self.assertIn("if polled is not None:", stage)
+        self.assertIn("for w_fd, w_off, s_fd, s_off, dim, sb, v0, v1, layer, buf in self.tables:", stage)
         self.assertNotIn("engram_poll", ens.SRC.read_text())  # the default .so does not change
         self.assertIn('#include "engram_native.c"', enp.SRC.read_text())  # one dequant source
 

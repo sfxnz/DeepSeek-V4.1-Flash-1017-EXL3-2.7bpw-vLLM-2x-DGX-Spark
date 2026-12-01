@@ -258,7 +258,7 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(aod.enabled({"DSV41_ATTN_OUT_DEFER": "1"}))
         self.assertFalse(aod.enabled({"DSV41_ATTN_OUT_DEFER": "0"}))
         self.assertFalse(aod.enabled({}))
-        self.assertIn('_patch("attn_out_defer", _p_attn_out_defer)', (PATCH / "sitecustomize.py").read_text())
+        self.assertIn('_on_import("vllm.models.deepseek_v4_1.attention", "attn_out_defer", _p_attn_out_defer)', (PATCH / "sitecustomize.py").read_text())
         run_sh = (ROOT / "run.sh").read_text()
         self.assertIn('DSV41_ATTN_OUT_DEFER="${DSV41_ATTN_OUT_DEFER:-1}"', run_sh)
         self.assertIn("  DSV41_ATTN_OUT_DEFER=\n", run_sh)

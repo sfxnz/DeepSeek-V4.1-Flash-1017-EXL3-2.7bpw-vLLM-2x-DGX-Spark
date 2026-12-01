@@ -58,6 +58,7 @@ Top-level imports are stdlib only.
 
 from __future__ import annotations
 
+import ctypes
 import inspect
 import os
 
@@ -65,6 +66,7 @@ LOG_ENGAGED = "dsv41: nccl eager twin engaged"
 LOG_DISARMED = ("dsv41: nccl eager twin DISARMED", "dsv41: nccl eager twin REFUSED")
 
 ENV = "DSV41_NCCL_EAGER_TWIN"
+ENV_GRAPH_CTAS = "DSV41_NCCL_GRAPH_MAX_CTAS"
 MIXING_ENV = "NCCL_GRAPH_MIXING_SUPPORT"
 
 # PyNcclCommunicator methods that enqueue NCCL work on a stream: routed per call.
@@ -255,6 +257,83 @@ def stream_is_capturing(stream=None) -> bool:
         return bool(torch.cuda.is_current_stream_capturing())
 
 
+def _graph_max_ctas(env=None) -> int:
+    env = os.environ if env is None else env
+    raw = (env.get(ENV_GRAPH_CTAS, "0") or "0").strip()
+    return max(0, int(raw))
+
+
+class _NcclConfig23007(ctypes.Structure):
+    """Exact ncclConfig_v23000 struct layout for validated NCCL 2.30.7."""
+
+    _fields_ = [
+        ("size", ctypes.c_size_t),
+        ("magic", ctypes.c_uint),
+        ("version", ctypes.c_uint),
+        ("blocking", ctypes.c_int),
+        ("cgaClusterSize", ctypes.c_int),
+        ("minCTAs", ctypes.c_int),
+        ("maxCTAs", ctypes.c_int),
+        ("netName", ctypes.c_char_p),
+        ("splitShare", ctypes.c_int),
+        ("trafficClass", ctypes.c_int),
+        ("commName", ctypes.c_char_p),
+        ("collnetEnable", ctypes.c_int),
+        ("CTAPolicy", ctypes.c_int),
+        ("shrinkShare", ctypes.c_int),
+        ("nvlsCTAs", ctypes.c_int),
+        ("nChannelsPerNetPeer", ctypes.c_int),
+        ("nvlinkCentricSched", ctypes.c_int),
+        ("graphUsageMode", ctypes.c_int),
+        ("numRmaCtx", ctypes.c_int),
+        ("maxP2pPeers", ctypes.c_int),
+        ("graphStreamOrdering", ctypes.c_int),
+    ]
+
+
+def _reinit_comm_ctas(comm, cpu_group, max_ctas: int) -> None:
+    """Re-initialize graph communicator with minCTAs=maxCTAs=max_ctas via ncclCommInitRankConfig."""
+    import torch
+    import torch.distributed as dist
+    from vllm.distributed.device_communicators.pynccl_wrapper import (
+        ncclComm_t,
+        ncclResult_t,
+        ncclUniqueId,
+    )
+
+    fn = comm.nccl.lib.ncclCommInitRankConfig
+    fn.restype = ncclResult_t
+    fn.argtypes = [
+        ctypes.POINTER(ncclComm_t),
+        ctypes.c_int,
+        ncclUniqueId,
+        ctypes.c_int,
+        ctypes.POINTER(_NcclConfig23007),
+    ]
+    uid = comm.nccl.ncclGetUniqueId() if comm.rank == 0 else ncclUniqueId()
+    uid_t = torch.tensor(list(uid.internal), dtype=torch.uint8)
+    dist.broadcast(uid_t, src=0, group=cpu_group)
+    for i, b in enumerate(uid_t.tolist()):
+        uid.internal[i] = b
+    cfg = _NcclConfig23007()
+    cfg.size = ctypes.sizeof(_NcclConfig23007)
+    cfg.magic = 0xCAFEBEEF
+    cfg.version = 23007
+    int_min = -2147483648
+    for fname, _ in _NcclConfig23007._fields_[3:]:
+        setattr(cfg, fname, None if fname in ("netName", "commName") else int_min)
+    cfg.minCTAs = max_ctas
+    cfg.maxCTAs = max_ctas
+    cfg.graphUsageMode = 0
+    new_comm = ncclComm_t()
+    rc = fn(ctypes.byref(new_comm), comm.world_size, uid, comm.rank, ctypes.byref(cfg))
+    if rc != 0:
+        raise RuntimeError(f"ncclCommInitRankConfig(maxCTAs={max_ctas}) failed rc={rc}")
+    old_comm = comm.comm
+    comm.comm = new_comm
+    comm.nccl.ncclCommDestroy(old_comm)
+
+
 def wrap_init(orig_init, pynccl_cls, capturing, log=print):
     """CudaCommunicator.__init__ that installs the router after the stock init."""
     sig = inspect.signature(orig_init)
@@ -283,13 +362,19 @@ def wrap_init(orig_init, pynccl_cls, capturing, log=print):
             log(f"dsv41: nccl eager twin guard on {name}: eager-only, a captured call raises")
             return
         tcp = sig.bind(self, *args, **kwargs).arguments.get("tcp_store_group")
-        twin = pynccl_cls(group=self.cpu_group if tcp is None else tcp, device=self.device)
+        grp = self.cpu_group if tcp is None else tcp
+        twin = pynccl_cls(group=grp, device=self.device)
         if getattr(twin, "disabled", True):
             raise RuntimeError(f"dsv41: nccl eager twin DISARMED: eager twin for {name} came up disabled")
+        ctas = _graph_max_ctas()
+        ctas_note = ""
+        if ctas > 0:
+            _reinit_comm_ctas(comm, grp, ctas)
+            ctas_note = f", graph maxCTAs={ctas}"
         self.pynccl_comm = GraphEagerRouter(comm, twin, capturing, name, positions, log)
         log(
-            f"dsv41: nccl eager twin engaged on {name}: captured collectives -> stock comm, eager -> twin; "
-            f"{MIXING_ENV}={os.environ.get(MIXING_ENV)}"
+            f"dsv41: nccl eager twin engaged on {name}: captured collectives -> stock comm{ctas_note}, "
+            f"eager -> twin; {MIXING_ENV}={os.environ.get(MIXING_ENV)}"
         )
 
     __init__._dsv41_eager_twin = True

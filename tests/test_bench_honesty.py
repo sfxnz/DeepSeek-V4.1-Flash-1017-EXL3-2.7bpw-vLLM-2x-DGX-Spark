@@ -79,7 +79,7 @@ class MicroPhaseTests(unittest.TestCase):
         def fake_stream(url, model, prompt, max_tokens, timeout):
             docs.append(prompt)
             return {"ttft_s": 2.0, "wall_s": 3.0, "prompt_tokens": 1000,
-                    "completion_tokens": max_tokens, "decode_s": 1.0}
+                    "cached_tokens": 0, "completion_tokens": max_tokens, "decode_s": 1.0}
 
         argv = ["micro.py", "--contexts", "1024", "--runs", "1"]
         out = io.StringIO()

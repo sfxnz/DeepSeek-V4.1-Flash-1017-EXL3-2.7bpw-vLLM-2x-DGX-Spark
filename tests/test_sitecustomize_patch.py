@@ -25,6 +25,7 @@ REQUIRED = {
     "warmup_stubs",
     "swa_page_coerce",
     "kernel_block_sizes",
+    "kernel_block_sizes_mla",
     "extra_page_bump",
     "native_indexer_decode",
     "indexer_adaptive",
@@ -65,8 +66,11 @@ def _patch_calls() -> dict[str, ast.Call]:
     for node in ast.parse(SITE.read_text()).body:
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
             call = node.value
-            if getattr(call.func, "id", None) == "_patch":
+            fn = getattr(call.func, "id", None)
+            if fn == "_patch":
                 calls[call.args[0].value] = call
+            elif fn == "_on_import":
+                calls[call.args[1].value] = call
     return calls
 
 

@@ -80,12 +80,20 @@ PATCHES = {
     "mhc_prefill.py": {"DSV41_MHC_PREFILL_FUSED": "1"},
     "chat_encoder_1017.py": {},  # sitecustomize rewrite, every process
     "image_16bit_gray.py": {"DSV41_IMAGE_16BIT_GRAY": "1"},  # sitecustomize rewrite, every process
+    "dspark_mxfp4_moe.py": {"DSV41_DSPARK_MXFP4_GEMV": "1"},
+    "dspark_per_batch_draft.py": {"DSV41_DSPARK_PER_BATCH_DRAFT": "1"},
     "dspark_adaptive.py": {"DSV41_DSPARK_ADAPTIVE": "1"},  # opt-in; armed line per rank when on
     "decoder_replay.py": {"DSV41_DECODER_REPLAY_ROWS": "2670"},  # other W: disarm markers only
     "prefix_end_fallback.py": {"DSV41_PREFIX_END_FALLBACK": "1"},
     "prefix_reply_retain.py": {"DSV41_PREFIX_REPLY_RETAIN": "1"},
     "sched_prefill_cap.py": {"DSV41_SCHED_PREFILL_CAP": "2048"},  # every process; other caps: disarm markers only
 }
+# Scheduler-only patches run inside EngineCore (head only; headless worker has no scheduler).
+HEAD_ONLY_PATCHES = frozenset({
+    "prefix_end_fallback.py",
+    "prefix_reply_retain.py",
+    "sched_prefill_cap.py",
+})
 # K coverage of the p2b dataflow lever (see the module docstring).
 DATAFLOW_GATE = {"DSV41_P2B_COOP": "2"}
 DATAFLOW_K_DEFAULT = (2,)  # widen_p2b_dataflow.py: K = 2 MCG only
@@ -211,6 +219,8 @@ def audit(logs: dict[str, str], env, pack_config: dict | None = None) -> list[st
         if rank == GATEWAY_RANK:
             continue
         for label, marker in expected:
+            if rank == "worker" and label in HEAD_ONLY_PATCHES:
+                continue
             if marker not in text:
                 problems.append(f"{rank}: missing {marker!r} ({label})")
         seen = set()

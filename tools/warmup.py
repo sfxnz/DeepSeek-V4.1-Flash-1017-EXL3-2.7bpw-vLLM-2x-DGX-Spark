@@ -48,7 +48,7 @@ def _prefill(nonce: str, doc: str) -> str:
     return f"[{nonce}]\n{doc}\n\nSummarize the text above in one sentence."
 
 
-def requests(nonce: str, vision: bool = True) -> list[tuple[str, str | list, float, int]]:
+def requests(nonce: str, vision: bool = True, mhc_buckets: bool = True) -> list[tuple[str, str | list, float, int]]:
     """(label, content, temperature, max_tokens) for the warmup chats."""
     seed = int(nonce, 16)
     # Cut like the bucket prefills: build_doc overshoots by up to one repo segment
@@ -59,10 +59,11 @@ def requests(nonce: str, vision: bool = True) -> list[tuple[str, str | list, flo
         ("t=0.7", f"[{nonce}] Name one prime number above 100.", 0.7, 16),
         ("prefill", _prefill(nonce, doc), 0.0, 8),
     ]
-    for i, tokens in enumerate(BUCKET_PREFILL_TOKENS, start=1):
-        chars = int(tokens / TOKENS_PER_CHAR)
-        bucket_doc = build_doc(tokens, TOKENS_PER_CHAR, seed=seed + i)[:chars]
-        reqs.append((f"prefill-{tokens}", _prefill(nonce, bucket_doc), 0.0, 8))
+    if mhc_buckets:
+        for i, tokens in enumerate(BUCKET_PREFILL_TOKENS, start=1):
+            chars = int(tokens / TOKENS_PER_CHAR)
+            bucket_doc = build_doc(tokens, TOKENS_PER_CHAR, seed=seed + i)[:chars]
+            reqs.append((f"prefill-{tokens}", _prefill(nonce, bucket_doc), 0.0, 8))
     if vision:
         reqs.append(("vision", [
             {"type": "text", "text": f"[{nonce}] What color is this image? Reply with one word only."},
@@ -76,9 +77,10 @@ def main() -> int:
     ap.add_argument("--url", default="http://127.0.0.1:8000/v1/chat/completions")
     ap.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash-1017")
     ap.add_argument("--no-vision", action="store_true", help="LANGUAGE_MODEL_ONLY=1 serve")
+    ap.add_argument("--skip-mhc-buckets", action="store_true", help="Skip obsolete TileLang mHC bucket warmups when mhc_prefill_fused is on")
     args = ap.parse_args()
     nonce = secrets.token_hex(8)
-    for label, prompt, temperature, max_tokens in requests(nonce, vision=not args.no_vision):
+    for label, prompt, temperature, max_tokens in requests(nonce, vision=not args.no_vision, mhc_buckets=not args.skip_mhc_buckets):
         body = {
             "model": args.model,
             "messages": [{"role": "user", "content": prompt}],

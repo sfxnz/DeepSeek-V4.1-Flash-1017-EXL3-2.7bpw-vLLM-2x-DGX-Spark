@@ -39,12 +39,15 @@ LOG_DISARMED = ("[woa-requant] fp8 path rejected", "[woa-prepack] REJECTED")
 
 HELPER = r'''
 # --- fix_o_proj_woa_fp8: exact requant of emulated-dequant wo_a ---
+_WOA_REQUANT_TESTED = set()
+
+
 def _woa_try_requant(wo_a, n_groups, o_lora_rank):
     """One-time BF16 -> e4m3 requant using the layer's retained e8m0 scales.
 
     Returns True when wo_a now carries fp8 weights and the fp8 einsum path
-    may run. Self-tests the einsum on a dummy row first; any failure leaves
-    the layer untouched (stock bf16 bmm fallback) and is logged once.
+    may run. Self-tests the einsum once per unique (n_groups, o_lora_rank, k, device)
+    shape; any failure leaves the layer untouched (stock bf16 bmm fallback) and is logged once.
     """
     import torch as _torch
 
@@ -85,20 +88,23 @@ def _woa_try_requant(wo_a, n_groups, o_lora_rank):
         w8 = (wf / s.unsqueeze(-1)).to(_torch.float8_e4m3fn).view(n, k)
         w8_3d = w8.view(n_groups, o_lora_rank, k)
         s_3d = s.view(n_groups, o_lora_rank, k // 32)
-        from vllm.utils.deep_gemm import fp8_einsum as _fp8_einsum
+        shape_key = (int(n_groups), int(o_lora_rank), int(k), str(w.device))
+        if shape_key not in _WOA_REQUANT_TESTED:
+            from vllm.utils.deep_gemm import fp8_einsum as _fp8_einsum
 
-        x8 = _torch.ones(1, n_groups, k, device=w.device, dtype=_torch.float8_e4m3fn)
-        xs = _torch.ones(1, n_groups, k // 32, device=w.device, dtype=_torch.float32)
-        z = _torch.empty(1, n_groups, o_lora_rank, device=w.device, dtype=_torch.bfloat16)
-        _fp8_einsum("bhr,hdr->bhd", (x8, xs), (w8_3d, s_3d), z, recipe=(1, 1, 32))
-        _torch.cuda.synchronize()
+            x8 = _torch.ones(1, n_groups, k, device=w.device, dtype=_torch.float8_e4m3fn)
+            xs = _torch.ones(1, n_groups, k // 32, device=w.device, dtype=_torch.float32)
+            z = _torch.empty(1, n_groups, o_lora_rank, device=w.device, dtype=_torch.bfloat16)
+            _fp8_einsum("bhr,hdr->bhd", (x8, xs), (w8_3d, s_3d), z, recipe=(1, 1, 32))
+            _torch.cuda.synchronize()
+            _WOA_REQUANT_TESTED.add(shape_key)
+            print(
+                f"[woa-requant] fp8 einsum engaged: {tuple(w8_3d.shape)}",
+                flush=True,
+            )
         wo_a.weight = _torch.nn.Parameter(w8_3d.contiguous(), requires_grad=False)
         wo_a.weight_scale = _torch.nn.Parameter(s_3d.contiguous(), requires_grad=False)
         wo_a._woa_fp8ok = True
-        print(
-            f"[woa-requant] fp8 einsum engaged: {tuple(w8_3d.shape)}",
-            flush=True,
-        )
         return True
     except Exception as exc:  # noqa: BLE001 - diagnostic fallback by design
         wo_a._woa_fp8fail = True
@@ -127,14 +133,16 @@ PREPACK_HELPER = r'''
 import os as _woa_os
 
 _WOA_PREPACK = _woa_os.environ.get("DSV41_WOA_PREPACK", "0") == "1"
+_WOA_PREPACK_TESTED = set()
 
 
 def _woa_prepacked_scale(wo_a, weight_scale, n_groups, o_lora_rank, einsum_recipe):
     """fp32 wo_a scale -> DeepGEMM packed UE8M0 layout, once per layer.
 
     Returns the scale to hand to fp8_einsum. The packed tensor is cached on
-    wo_a as-is. Bitwise self-test first; any mismatch or error keeps the fp32
-    scale for this layer and is logged once.
+    wo_a as-is. Bitwise self-test once per unique (n_groups, o_lora_rank, k,
+    einsum_recipe, device) shape; any mismatch or error keeps the fp32 scale
+    for this layer and is logged once.
     """
     import torch as _torch
 
@@ -146,33 +154,37 @@ def _woa_prepacked_scale(wo_a, weight_scale, n_groups, o_lora_rank, einsum_recip
     if _torch.cuda.is_current_stream_capturing():
         return weight_scale  # pack during an eager pass, never mid-capture
     try:
-        from vllm.utils.deep_gemm import fp8_einsum as _fp8_einsum
         from vllm.utils.deep_gemm import transform_sf_into_required_layout as _tsf
 
         w = wo_a.weight
         k = int(w.shape[-1])
         sp = _tsf(weight_scale, o_lora_rank, k, einsum_recipe, n_groups, False)
-        gen = _torch.Generator(device=w.device)
-        gen.manual_seed(0)
-        m, kb = 4, k // int(einsum_recipe[2])
-        x8 = _torch.randn(m, n_groups, k, device=w.device, generator=gen)
-        x8 = x8.to(_torch.float8_e4m3fn)
-        xs = _torch.randint(-8, 8, (m, n_groups, kb), device=w.device, generator=gen)
-        xs = _torch.exp2(xs.float())
-        z_ref = _torch.empty(m, n_groups, o_lora_rank, device=w.device, dtype=_torch.bfloat16)
-        z_new = _torch.empty_like(z_ref)
-        _fp8_einsum("bhr,hdr->bhd", (x8, xs), (w, weight_scale), z_ref, recipe=einsum_recipe)
-        _fp8_einsum("bhr,hdr->bhd", (x8, xs), (w, sp), z_new, recipe=einsum_recipe)
-        _torch.cuda.synchronize()
-        if not _torch.equal(z_ref, z_new):
-            diff = (z_ref.float() - z_new.float()).abs().max().item()
-            raise ValueError(f"self-test not bitwise equal (maxabs {diff})")
+        shape_key = (int(n_groups), int(o_lora_rank), int(k), tuple(einsum_recipe), str(w.device))
+        if shape_key not in _WOA_PREPACK_TESTED:
+            from vllm.utils.deep_gemm import fp8_einsum as _fp8_einsum
+
+            gen = _torch.Generator(device=w.device)
+            gen.manual_seed(0)
+            m, kb = 4, k // int(einsum_recipe[2])
+            x8 = _torch.randn(m, n_groups, k, device=w.device, generator=gen)
+            x8 = x8.to(_torch.float8_e4m3fn)
+            xs = _torch.randint(-8, 8, (m, n_groups, kb), device=w.device, generator=gen)
+            xs = _torch.exp2(xs.float())
+            z_ref = _torch.empty(m, n_groups, o_lora_rank, device=w.device, dtype=_torch.bfloat16)
+            z_new = _torch.empty_like(z_ref)
+            _fp8_einsum("bhr,hdr->bhd", (x8, xs), (w, weight_scale), z_ref, recipe=einsum_recipe)
+            _fp8_einsum("bhr,hdr->bhd", (x8, xs), (w, sp), z_new, recipe=einsum_recipe)
+            _torch.cuda.synchronize()
+            if not _torch.equal(z_ref, z_new):
+                diff = (z_ref.float() - z_new.float()).abs().max().item()
+                raise ValueError(f"self-test not bitwise equal (maxabs {diff})")
+            _WOA_PREPACK_TESTED.add(shape_key)
+            print(
+                f"[woa-prepack] packed ue8m0 scale engaged: {tuple(sp.shape)} "
+                f"stride={tuple(sp.stride())} dtype={sp.dtype}",
+                flush=True,
+            )
         wo_a._woa_sf_packed = sp
-        print(
-            f"[woa-prepack] packed ue8m0 scale engaged: {tuple(sp.shape)} "
-            f"stride={tuple(sp.stride())} dtype={sp.dtype}",
-            flush=True,
-        )
         return sp
     except Exception as exc:  # noqa: BLE001 - fallback by design, logged loudly
         wo_a._woa_sf_packfail = True
@@ -204,9 +216,17 @@ PREPACK_NEW = """        weight_scale = (
         fp8_einsum("""
 
 
+def _replace_block(src: str, start_marker: str, end_marker: str, new_block: str) -> str:
+    a = src.index(start_marker)
+    b = src.index(end_marker, a)
+    return src[:a] + new_block + src[b:]
+
+
 def patch_prepack(src: str) -> str:
-    if "_woa_prepacked_scale" in src:
+    if "_WOA_PREPACK_TESTED" in src:
         return src
+    if "# --- woa_prepack:" in src and HELPER_ANCHOR in src:
+        return _replace_block(src, "\n# --- woa_prepack:", HELPER_ANCHOR, PREPACK_HELPER)
     if src.count(HELPER_ANCHOR) != 1 or src.count(PREPACK_OLD) != 1:
         raise SystemExit(
             f"fix_o_proj_woa_fp8: prepack anchor not found (count={src.count(PREPACK_OLD)})"
@@ -220,8 +240,11 @@ def patch(src: str) -> str:
 
 
 def patch_requant(src: str) -> str:
-    if "_woa_try_requant" in src:
+    if "_WOA_REQUANT_TESTED" in src:
         return src
+    if "# --- fix_o_proj_woa_fp8:" in src:
+        end = "\n# --- woa_prepack:" if "\n# --- woa_prepack:" in src else HELPER_ANCHOR
+        return _replace_block(src, "\n# --- fix_o_proj_woa_fp8:", end, HELPER)
     if src.count(HELPER_ANCHOR) != 1:
         raise SystemExit("fix_o_proj_woa_fp8: function anchor not found")
     if src.count(ANCHOR_OLD) != 1:

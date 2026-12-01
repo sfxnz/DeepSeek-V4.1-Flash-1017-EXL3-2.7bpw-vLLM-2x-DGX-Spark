@@ -223,13 +223,23 @@ class _NativeStager:
             )
         sb = max(t[5] for t in self.tables)
         rows = self.max_tokens * self.local_heads
-        self.sw = torch.empty((rows, self.dim), dtype=torch.uint8)
-        self.ss = torch.empty((rows, sb), dtype=torch.uint8)
+        n_tab = len(self.tables)
+        self.sw_list = [torch.empty((rows, self.dim), dtype=torch.uint8) for _ in range(n_tab)]
+        self.ss_list = [torch.empty((rows, sb), dtype=torch.uint8) for _ in range(n_tab)]
+        self.sw = self.sw_list[0]
+        self.ss = self.ss_list[0]
         self.lut = (
             torch.arange(256, dtype=torch.int32).to(torch.uint8)
             .view(torch.float8_e4m3fn).to(torch.float32).contiguous()
         )
-        self.stats = (ctypes.c_int64 * NSTATS)()
+        self.stats_list = [(ctypes.c_int64 * NSTATS)() for _ in range(n_tab)]
+        self.stats = self.stats_list[0]
+        if n_tab > 1:
+            import concurrent.futures
+
+            self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=n_tab)
+        else:
+            self.pool = None
         self.census_every = census_every()
         self.acc = [0, 0, 0, 0, 0.0]  # calls, rows, misses, syscalls, seconds
         self.poll = None  # DSV41_ENGRAM_NATIVE_POLL=1: all tables in one pass, misses polled
@@ -258,18 +268,44 @@ class _NativeStager:
         polled = self._gather_poll(stager, n) if self.poll is not None else None
         if polled is not None:
             rows, misses, calls = polled[0], polled[2], polled[3]
-        for w_fd, w_off, s_fd, s_off, dim, sb, v0, v1, layer, buf in (self.tables if polled is None else ()):
-            rc = self.lib.eng_gather_bf16(
-                w_fd, w_off, s_fd, s_off, dim, sb, v0, v1,
-                base + layer * self.heads_valid * 4, stride, n, self.heads_valid,
-                self.local_heads, self.lut.data_ptr(), buf.data_ptr(),
-                self.sw.data_ptr(), self.ss.data_ptr(), 1, self.stats,
-            )
-            if rc:
-                raise OSError(-rc, f"eng_gather_bf16 layer {layer}: {os.strerror(-rc)}")
-            rows += self.stats[0]
-            misses += self.stats[2]
-            calls += self.stats[3]
+        elif getattr(self, "pool", None) is not None and n >= 16:
+            # Cold short prompts (n=16..32, 200-384 rows/table): run all tables concurrently off the GIL.
+            def _do_one(idx: int):
+                w_fd, w_off, s_fd, s_off, dim, sb, v0, v1, layer, buf = self.tables[idx]
+                st = self.stats_list[idx]
+                rc = self.lib.eng_gather_bf16(
+                    w_fd, w_off, s_fd, s_off, dim, sb, v0, v1,
+                    base + layer * self.heads_valid * 4, stride, n, self.heads_valid,
+                    self.local_heads, self.lut.data_ptr(), buf.data_ptr(),
+                    self.sw_list[idx].data_ptr(), self.ss_list[idx].data_ptr(), 1, st,
+                )
+                if rc:
+                    raise OSError(-rc, f"eng_gather_bf16 layer {layer}: {os.strerror(-rc)}")
+                return st[0], st[2], st[3]
+
+            futs = [self.pool.submit(_do_one, i) for i in range(1, len(self.tables))]
+            r0, m0, c0 = _do_one(0)
+            rows += r0
+            misses += m0
+            calls += c0
+            for f in futs:
+                ri, mi, ci = f.result()
+                rows += ri
+                misses += mi
+                calls += ci
+        else:
+            for w_fd, w_off, s_fd, s_off, dim, sb, v0, v1, layer, buf in self.tables:
+                rc = self.lib.eng_gather_bf16(
+                    w_fd, w_off, s_fd, s_off, dim, sb, v0, v1,
+                    base + layer * self.heads_valid * 4, stride, n, self.heads_valid,
+                    self.local_heads, self.lut.data_ptr(), buf.data_ptr(),
+                    self.sw.data_ptr(), self.ss.data_ptr(), 1, self.stats,
+                )
+                if rc:
+                    raise OSError(-rc, f"eng_gather_bf16 layer {layer}: {os.strerror(-rc)}")
+                rows += self.stats[0]
+                misses += self.stats[2]
+                calls += self.stats[3]
         if self.census_every:
             a = self.acc
             a[0] += 1

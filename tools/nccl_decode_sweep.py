@@ -57,8 +57,8 @@ AG_ROWS = (3, 4, 6, 8)
 
 # Serve env that is not a tuning knob (run.sh docker args), identical in every arm.
 BASE_ENV = {
-    "NCCL_IB_HCA": "rocep1s0f1",
-    "NCCL_CROSS_NIC": "1",
+    "NCCL_IB_HCA": "rocep1s0f1,roceP2p1s0f1",
+    "NCCL_CROSS_NIC": "0",
     "NCCL_NET": "IB",
     "NCCL_IB_DISABLE": "0",
     "NCCL_NVLS_ENABLE": "0",

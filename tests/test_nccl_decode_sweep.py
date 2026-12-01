@@ -39,7 +39,7 @@ class ArmTests(unittest.TestCase):
             if k in ("NCCL_IB_HCA", "NCCL_CROSS_NIC"):
                 continue  # $HCA and the FORWARD_ENVS default
             self.assertIn(f'"{k}={v}"', sh, k)
-        self.assertIn("NCCL_CROSS_NIC=1", sh)
+        self.assertIn("NCCL_CROSS_NIC=0", sh)
 
     def test_every_arm_carries_base_env_and_keep_arm_is_exact(self) -> None:
         for name in sw.ARMS:

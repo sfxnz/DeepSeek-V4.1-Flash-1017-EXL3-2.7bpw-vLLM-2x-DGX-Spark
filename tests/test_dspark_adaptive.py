@@ -929,7 +929,7 @@ class SpecTierRunShTests(unittest.TestCase):
             "num_speculative_tokens_per_batch_size": [[1, 2, 5], [3, 4, 3]],
         })
         sizes = json.loads(_field(proc.stdout, "compilation_config"))["cudagraph_capture_sizes"]
-        self.assertEqual(sizes, [1, 4, 5, 6, 8, 10, 12, 15, 16, 20])
+        self.assertEqual(sizes, [1, 4, 5, 6, 8, 10, 12, 15, 16, 20, 32])
         ks = tier_k("1-2:5,3-4:3")
         for c in range(1, 5):
             for s in range(1, c + 1):  # width picked at batch c, decoded by s <= c requests
@@ -940,11 +940,11 @@ class SpecTierRunShTests(unittest.TestCase):
         import json
 
         for spec, seqs, k, want in (
-            ("1-2:3,3-4:1", "4", "3", [1, 2, 3, 4, 6, 8, 9, 12]),
-            ("1:5,2:4,3-4:3", "4", "5", [1, 4, 5, 6, 8, 10, 12, 15, 16, 20]),
-            ("1:5,2:3", "2", "5", [1, 4, 5, 6, 8, 10]),
-            ("1-4:3", "4", "3", [1, 3, 4, 6, 8, 9, 12, 16]),  # one tier = the fixed-k set
-            (" 1-2:5 , 3-4:3 ", "4", "5", [1, 4, 5, 6, 8, 10, 12, 15, 16, 20]),
+            ("1-2:3,3-4:1", "4", "3", [1, 2, 3, 4, 6, 8, 9, 12, 32]),
+            ("1:5,2:4,3-4:3", "4", "5", [1, 4, 5, 6, 8, 10, 12, 15, 16, 20, 32]),
+            ("1:5,2:3", "2", "5", [1, 4, 5, 6, 8, 10, 32]),
+            ("1-4:3", "4", "3", [1, 3, 4, 6, 8, 9, 12, 16, 32]),  # one tier = the fixed-k set + short-prompt graph
+            (" 1-2:5 , 3-4:3 ", "4", "5", [1, 4, 5, 6, 8, 10, 12, 15, 16, 20, 32]),
         ):
             proc = _validate(NUM_SPECULATIVE_TOKENS_PER_BATCH=spec, MAX_NUM_SEQS=seqs)
             self.assertEqual(proc.returncode, 0, (spec, proc.stderr))
@@ -955,12 +955,13 @@ class SpecTierRunShTests(unittest.TestCase):
     def test_default_is_the_d4_tiers(self) -> None:
         import json
 
+        # e20-perf5 default is uniform k=5 (with 1-2:5,3-4:3 available as a Pareto low-ITL toggle).
         proc = _validate()
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(_field(proc.stdout, "spec_tokens"), "5")
         spec = json.loads(_field(proc.stdout, "spec_config"))
-        self.assertEqual(spec["num_speculative_tokens_per_batch_size"], [[1, 2, 5], [3, 4, 3]])
-        self.assertIn('"cudagraph_capture_sizes":[1,4,5,6,8,10,12,15,16,20]', proc.stdout)
+        self.assertNotIn("num_speculative_tokens_per_batch_size", spec)
+        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24,32]', proc.stdout)
 
     def test_zero_is_one_k(self) -> None:
         for extra in ({}, {"MAX_NUM_SEQS": "2"}, {"SPEC_CONFIG": '{"method":"dspark","num_speculative_tokens":3}'}):
@@ -968,10 +969,10 @@ class SpecTierRunShTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, (extra, proc.stderr))
             self.assertNotIn("per_batch_size", _field(proc.stdout, "spec_config"), extra)
         proc = _validate(NUM_SPECULATIVE_TOKENS_PER_BATCH="0")
-        self.assertEqual(_field(proc.stdout, "spec_tokens"), "3")
-        self.assertIn('"cudagraph_capture_sizes":[1,3,4,6,8,9,12,16]', proc.stdout)
+        self.assertEqual(_field(proc.stdout, "spec_tokens"), "5")
+        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24,32]', proc.stdout)
         self.assertEqual(_validate(SPEC="none", NUM_SPECULATIVE_TOKENS_PER_BATCH="0").returncode, 0)
-        proc = _validate(MAX_NUM_SEQS="2")  # the default tiers run to batch size 4
+        proc = _validate(MAX_NUM_SEQS="2", NUM_SPECULATIVE_TOKENS_PER_BATCH="1-2:5,3-4:3")
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("0 = one k (NUM_SPECULATIVE_TOKENS)", proc.stderr)
 
@@ -1018,7 +1019,7 @@ class SpecTierRunShTests(unittest.TestCase):
         spec, comp = (json.loads(x) for x in got["head"])
         self.assertEqual(spec["num_speculative_tokens"], 5)
         self.assertEqual(spec["num_speculative_tokens_per_batch_size"], [[1, 2, 5], [3, 4, 3]])
-        self.assertEqual(comp["cudagraph_capture_sizes"], [1, 4, 5, 6, 8, 10, 12, 15, 16, 20])
+        self.assertEqual(comp["cudagraph_capture_sizes"], [1, 4, 5, 6, 8, 10, 12, 15, 16, 20, 32])
 
 
 class EndToEndScriptTests(unittest.TestCase):

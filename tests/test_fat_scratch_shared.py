@@ -256,8 +256,8 @@ class InstallTests(unittest.TestCase):
 
     def test_sitecustomize_installs_it_after_the_plugin_load(self) -> None:
         site = (PATCH / "sitecustomize.py").read_text()
-        plugin = site.index('_patch("load_general_plugins", _p_load_general_plugins)')
-        ours = site.index('_patch("fat_scratch_shared", _p_fat_scratch_shared)')
+        plugin = site.index('_on_import("vllm.config", "load_general_plugins", _p_load_general_plugins)')
+        ours = site.index('_on_import("vllm.v1.worker.gpu_worker", "fat_scratch_shared", _p_fat_scratch_shared)')
         self.assertGreater(ours, plugin)
         body = site[site.index("def _p_fat_scratch_shared"):ours]
         self.assertIn("raise _PatchSkip", body)

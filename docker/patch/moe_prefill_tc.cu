@@ -72,11 +72,11 @@ void launch_gu(int device, cudaStream_t stream, const void* x, int hidden, int i
                "gu_kernel cooperative launch");
 }
 
-template <int KD>
+template <int KD, bool BF16_OUT>
 void launch_dn(int device, cudaStream_t stream, int hidden, int inter, const Tables& tb, const int* tok,
-               const half* w, const int4* items, int* ctrl, const half* a2, float* out)
+               const half* w, const int4* items, int* ctrl, const half* a2, void* out)
 {
-    auto kernel = dn_kernel<KD>;
+    auto kernel = dn_kernel<KD, BF16_OUT>;
     const int smem = dn_smem_bytes(KD);
     const int grid = persistent_grid(kernel, smem, device);
     kernel<<<grid, kThreads, smem, stream>>>(hidden, inter, tb, tok, w, items, ctrl, a2, out);
@@ -113,7 +113,8 @@ void moe_prefill_tc(at::Tensor x, at::Tensor out, at::Tensor token_sorted, at::T
     const int n_exp = (int) counts.size(0) - 1;
     TORCH_CHECK(hidden % 128 == 0 && inter % 128 == 0 && hidden >= 128 && inter >= 128, "hidden and inter must be multiples of 128");
     TORCH_CHECK(n_exp >= 1 && n_exp <= 1024, "1..1024 local experts");
-    TORCH_CHECK(out.scalar_type() == at::kFloat && out.dim() == 2 && out.size(0) == tokens && out.size(1) == hidden, "out must be [T, hidden] fp32");
+    TORCH_CHECK((out.scalar_type() == at::kFloat || out.scalar_type() == at::kBFloat16) && out.dim() == 2 &&
+                out.size(0) == tokens && out.size(1) == hidden, "out must be [T, hidden] fp32 or bf16");
     TORCH_CHECK(counts.scalar_type() == at::kLong, "counts must be int64");
     const int64_t slots = token_sorted.numel();
     TORCH_CHECK(token_sorted.scalar_type() == at::kInt && weight_sorted.scalar_type() == at::kHalf && weight_sorted.numel() == slots,
@@ -164,12 +165,17 @@ void moe_prefill_tc(at::Tensor x, at::Tensor out, at::Tensor token_sorted, at::T
     check_cuda(cudaPeekAtLastError(), "gate/up launch");
 
     const half* wp = reinterpret_cast<const half*>(weight_sorted.data_ptr());
-    float* op = out.data_ptr<float>();
+    void* op = out.data_ptr();
+    const bool bf16_out = out.scalar_type() == at::kBFloat16;
+#define DN(K)                                                                                   \
+    (bf16_out ? launch_dn<K, true>(device, stream, hidden, inter, tb, tok, wp, it2, cptr, a2p, op) \
+              : launch_dn<K, false>(device, stream, hidden, inter, tb, tok, wp, it2, cptr, a2p, op))
     switch (k_d) {
-        case 2: launch_dn<2>(device, stream, hidden, inter, tb, tok, wp, it2, cptr, a2p, op); break;
-        case 3: launch_dn<3>(device, stream, hidden, inter, tb, tok, wp, it2, cptr, a2p, op); break;
-        default: launch_dn<4>(device, stream, hidden, inter, tb, tok, wp, it2, cptr, a2p, op); break;
+        case 2: DN(2); break;
+        case 3: DN(3); break;
+        default: DN(4); break;
     }
+#undef DN
     check_cuda(cudaPeekAtLastError(), "down launch");
 }
 

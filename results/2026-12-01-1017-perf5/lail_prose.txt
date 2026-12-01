@@ -1,0 +1,24 @@
+url=http://127.0.0.1:8001/v1/chat/completions model=deepseek-ai/DeepSeek-V4.1-Flash-1017 max_tokens=512 temperature=0.2 runs=6 phase=lail_prose c=1
+run=1 {"ttft_s": 1.9902241895906627, "decode_s": 12.040762654971331, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 243, "lail_tok_s": 42.52222343977588, "recipe_tok_s": 42.43917222212007, "tokens_per_chunk": 2.1069958847736627, "repeat_ratio": 0.002352941176470588, "collapsed": false, "preview": "The KV cache is the product, not a leftover after util. That inversion is the whole game on a box like the Spark, because the moment you stop treating cached attention state as a cache in the browser sense\u2014evictable, reconstructible, somebo", "acceptance_len": 2.115702479338843, "draft_acceptance_rate": 0.2231404958677686}
+run=2 {"ttft_s": 0.2535126181319356, "decode_s": 13.097271227743477, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 257, "lail_tok_s": 39.092112478777175, "recipe_tok_s": 39.01576069659206, "tokens_per_chunk": 1.9922178988326849, "repeat_ratio": 0.002386634844868735, "collapsed": false, "preview": "The KV cache is the product, not a leftover after util. That inversion is the whole game on a box like the Spark, because the moment you stop treating cached attention state as a byproduct of a request and start treating it as a first-class", "acceptance_len": 1.99609375, "draft_acceptance_rate": 0.19921875}
+run=3 {"ttft_s": 0.21705447509884834, "decode_s": 13.149638000875711, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 261, "lail_tok_s": 38.93643307640126, "recipe_tok_s": 38.860385355548914, "tokens_per_chunk": 1.9616858237547892, "repeat_ratio": 0.0024449877750611247, "collapsed": false, "preview": "The KV cache is the product, not a leftover after util. Once you internalize that, the whole scheduling conversation changes shape. You stop asking \"how many tokens per second did we get\" as if it were a single number and start asking *whos", "acceptance_len": 1.9653846153846155, "draft_acceptance_rate": 0.1930769230769231}
+run=4 {"ttft_s": 0.21261221775785089, "decode_s": 13.42896191496402, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 271, "lail_tok_s": 38.12655090111422, "recipe_tok_s": 38.052084981385484, "tokens_per_chunk": 1.8892988929889298, "repeat_ratio": 0.0025188916876574307, "collapsed": false, "preview": "The KV cache is the product, not a leftover after util. Once you internalize that, the whole scheduling story changes. On a Spark, the 128 GB of coherent memory is not a pool you fill and then defend; it's a working set you curate. A coding", "acceptance_len": 1.8925925925925926, "draft_acceptance_rate": 0.17851851851851852}
+run=5 {"ttft_s": 0.2233154629357159, "decode_s": 12.8773536211811, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 262, "lail_tok_s": 39.75972199426482, "recipe_tok_s": 39.68206628724478, "tokens_per_chunk": 1.9541984732824427, "repeat_ratio": 0.002325581395348837, "collapsed": false, "preview": "The scheduler's admission policy is where this becomes visible. A tab that has been idle for ninety seconds still holds its prefix; the moment it issues a tool call, the prefill is a cache hit and the first token arrives before the user has", "acceptance_len": 1.9578544061302683, "draft_acceptance_rate": 0.19157088122605365}
+run=6 {"ttft_s": 0.24779798090457916, "decode_s": 12.445232084952295, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 253, "lail_tok_s": 41.140253271698036, "recipe_tok_s": 41.05990121452675, "tokens_per_chunk": 2.0237154150197627, "repeat_ratio": 0.0024154589371980675, "collapsed": false, "preview": "The KV cache is the product, not a leftover after util. Once you internalize that, the whole scheduling problem inverts: you stop asking \"how much cache can I afford to keep\" and start asking \"which cache is worth keeping, and for whom.\" On", "acceptance_len": 2.0357142857142856, "draft_acceptance_rate": 0.20714285714285716}
+natural phase=lail_prose completion_tokens=512 finish_reason=length
+SUMMARY {
+  "phase": "lail_prose",
+  "concurrency": 1,
+  "max_tokens": 512,
+  "temperature": 0.2,
+  "n": 6,
+  "median_lail_tok_s": 39.425917236521,
+  "median_recipe_tok_s": 39.348913491918424,
+  "median_ttft_s": 0.23555672192014754,
+  "median_completion_tokens": 512.0,
+  "natural_completion_tokens": 512,
+  "natural_finish_reason": "length",
+  "post_eos_fraction": 0.0,
+  "median_acceptance_len": 1.9807391826923078,
+  "median_draft_acceptance_rate": 0.19614783653846155
+}

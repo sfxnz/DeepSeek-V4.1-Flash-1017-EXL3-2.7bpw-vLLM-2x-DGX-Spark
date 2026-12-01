@@ -1,0 +1,71 @@
+url=http://127.0.0.1:8001/v1/chat/completions model=deepseek-ai/DeepSeek-V4.1-Flash-1017 max_tokens=200 runs=5 concurrency=4 phases=['prose', 'structured'] prompts=DISTINCT per stream
+phase=prose_distinct c=4 run=1 wall=8.82s agg=96.77 tok/s per_stream=[25.28,26.84,24.60,24.20] ttft=[0.142,0.598,0.598,0.598] acc=2.484 ms_step=[98.3,92.6,101.0,102.7]
+phase=prose_distinct c=4 run=2 wall=7.44s agg=110.81 tok/s per_stream=[30.24,28.96,28.54,27.71] ttft=[0.260,0.260,0.260,0.260] acc=2.871 ms_step=[94.9,99.1,100.6,103.6]
+phase=prose_distinct c=4 run=3 wall=8.57s agg=95.74 tok/s per_stream=[27.19,26.33,25.41,23.94] ttft=[0.254,0.255,0.255,0.255] acc=2.460 ms_step=[90.5,93.4,96.8,102.8]
+phase=prose_distinct c=4 run=4 wall=7.91s agg=104.29 tok/s per_stream=[32.75,28.84,26.07,26.07] ttft=[0.277,0.276,0.277,0.276] acc=2.696 ms_step=[82.3,93.5,103.4,103.4]
+phase=prose_distinct c=4 run=5 wall=8.53s agg=98.10 tok/s per_stream=[30.99,26.67,26.80,24.53] ttft=[0.415,0.139,0.415,0.415] acc=2.658 ms_step=[85.8,99.7,99.2,108.4]
+phase=structured_distinct c=4 run=1 wall=3.37s agg=266.73 tok/s per_stream=[65.27,66.71,66.71,66.71] ttft=[0.144,0.383,0.383,0.383] acc=5.941 ms_step=[91.0,89.1,89.1,89.1]
+phase=structured_distinct c=4 run=2 wall=3.10s agg=275.25 tok/s per_stream=[68.85,68.84,68.84,68.84] ttft=[0.207,0.206,0.206,0.206] acc=5.941 ms_step=[86.3,86.3,86.3,86.3]
+phase=structured_distinct c=4 run=3 wall=3.12s agg=275.32 tok/s per_stream=[68.86,68.86,68.86,68.86] ttft=[0.225,0.225,0.225,0.225] acc=5.941 ms_step=[86.3,86.3,86.3,86.3]
+phase=structured_distinct c=4 run=4 wall=3.11s agg=276.37 tok/s per_stream=[69.13,69.12,69.12,69.12] ttft=[0.231,0.232,0.231,0.232] acc=5.941 ms_step=[85.9,86.0,86.0,86.0]
+phase=structured_distinct c=4 run=5 wall=3.11s agg=276.00 tok/s per_stream=[69.02,69.02,69.02,69.02] ttft=[0.226,0.227,0.227,0.227] acc=5.941 ms_step=[86.1,86.1,86.1,86.1]
+SUMMARY [
+  {
+    "phase": "prose_distinct",
+    "concurrency": 4,
+    "median_decode_tok_s": 26.733254829298133,
+    "median_ttft_s": 0.268012726213783,
+    "median_agg_tok_s": 98.10097948717316,
+    "median_completion_tokens": 200.0,
+    "n": 20,
+    "acceptance_len": 2.6254092992796334,
+    "draft_acceptance_rate": 0.32508185985592664,
+    "run_acceptance_len": [
+      2.4845,
+      2.871,
+      2.4601,
+      2.6957,
+      2.6578
+    ],
+    "median_run_acceptance_len": 2.6578073089700998,
+    "median_ms_per_step": 99.15440507760782,
+    "ttft_s_p50": 0.268012726213783,
+    "ttft_s_p90": 0.5976237001363188,
+    "ttft_s_p99": 0.5982100411271677,
+    "inter_chunk_ms_p50": 93.94503897055984,
+    "inter_chunk_ms_p90": 118.65651933476332,
+    "inter_chunk_ms_p99": 137.8361085196957,
+    "finish_reasons": {
+      "length": 20
+    }
+  },
+  {
+    "phase": "structured_distinct",
+    "concurrency": 4,
+    "median_decode_tok_s": 68.8577725420644,
+    "median_ttft_s": 0.22644136054441333,
+    "median_agg_tok_s": 275.3190696323307,
+    "median_completion_tokens": 200.0,
+    "n": 20,
+    "acceptance_len": 5.9411764705882355,
+    "draft_acceptance_rate": 0.9882352941176471,
+    "run_acceptance_len": [
+      5.9412,
+      5.9412,
+      5.9412,
+      5.9412,
+      5.9412
+    ],
+    "median_run_acceptance_len": 5.9411764705882355,
+    "median_ms_per_step": 86.28185681618548,
+    "ttft_s_p50": 0.22644136054441333,
+    "ttft_s_p90": 0.38253507083281874,
+    "ttft_s_p99": 0.38302316816523674,
+    "inter_chunk_ms_p50": 85.46218113042414,
+    "inter_chunk_ms_p90": 89.59378497675061,
+    "inter_chunk_ms_p99": 93.37283003609627,
+    "finish_reasons": {
+      "length": 20
+    }
+  }
+]

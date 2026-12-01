@@ -23,7 +23,8 @@ import threading
 from pathlib import Path
 
 ENV = "DSV41_MHC_PREFILL_FUSED"
-MIN_T = 25
+MIN_T = 33
+MEGA_MIN_T = 768
 NORM_H = 5120
 HC_MULT = 4
 PREBUILT_ROOT = Path("/opt/dsv41-mhc-prefill")
@@ -37,12 +38,17 @@ _LOCK = threading.Lock()
 _STATE = {
     "armed": True,
     "checked": False,
+    "checked_mega": False,
+    "mega_ok": True,
     "checked_standalone": False,
     "mod": None,
     "fn_post_li": None,
     "fn_coef": None,
     "fn_post_only": None,
     "fn_li_only": None,
+    "fn_mega": None,
+    "fn_li_mega": None,
+    "fn_packed": {},  # fallback cache if mhc_det is off
 }
 
 
@@ -67,7 +73,7 @@ def cubin_candidates(tag: str, arch: str, env=None) -> list[Path]:
 
 def _disarm(reason: str) -> None:
     if _STATE["armed"]:
-        print(f"{LOG_DISARMED} {reason}", flush=True)
+        print(f"dsv41: mhc prefill fused DISABLED -> {reason}", flush=True)
     _STATE["armed"] = False
 
 
@@ -79,6 +85,8 @@ def _load_kernels():
                 _STATE["fn_coef"],
                 _STATE["fn_post_only"],
                 _STATE["fn_li_only"],
+                _STATE["fn_mega"],
+                _STATE["fn_li_mega"],
             )
         from cuda.bindings import driver as cu
         import mhc_det_rt
@@ -109,6 +117,14 @@ def _load_kernels():
                 mhc_det_rt._ok(cu.cuModuleGetFunction(handle, b"mhc_prefill_li_only"), "get mhc_prefill_li_only"),
                 "mhc_prefill_li_only",
             )
+            fn_mega = mhc_det_rt.Function(
+                mhc_det_rt._ok(cu.cuModuleGetFunction(handle, b"mhc_prefill_mega"), "get mhc_prefill_mega"),
+                "mhc_prefill_mega",
+            )
+            fn_li_mega = mhc_det_rt.Function(
+                mhc_det_rt._ok(cu.cuModuleGetFunction(handle, b"mhc_prefill_li_mega"), "get mhc_prefill_li_mega"),
+                "mhc_prefill_li_mega",
+            )
             _STATE["mod"] = handle
         else:
             src = CU_PATH.read_text()
@@ -117,6 +133,8 @@ def _load_kernels():
             fn_coef = mod.function("mhc_prefill_coef")
             fn_post_only = mod.function("mhc_prefill_post_only")
             fn_li_only = mod.function("mhc_prefill_li_only")
+            fn_mega = mod.function("mhc_prefill_mega")
+            fn_li_mega = mod.function("mhc_prefill_li_mega")
             _STATE["mod"] = mod
             jit_dir = (os.environ.get("DSV41_JIT_CACHE_DIR", "") or "").strip()
             if jit_dir:
@@ -132,7 +150,27 @@ def _load_kernels():
         _STATE["fn_coef"] = fn_coef
         _STATE["fn_post_only"] = fn_post_only
         _STATE["fn_li_only"] = fn_li_only
-        return fn_post_li, fn_coef, fn_post_only, fn_li_only
+        _STATE["fn_mega"] = fn_mega
+        _STATE["fn_li_mega"] = fn_li_mega
+        return fn_post_li, fn_coef, fn_post_only, fn_li_only, fn_mega, fn_li_mega
+
+
+def _packed_fn(fn):
+    """Return mhc_det's exact stage-major packed RNE-TF32 fn tensor (0 extra VRAM when mhc_det is armed)."""
+    if tuple(fn.shape) != (24, HC_MULT * NORM_H):
+        return None
+    import mhc_det
+
+    key = fn.data_ptr()
+    hit = mhc_det._S.packed.get(key)
+    if hit is not None and hit[:2] == (tuple(fn.shape), fn._version):
+        return hit[2]
+    hit2 = _STATE["fn_packed"].get(key)
+    if hit2 is not None and hit2[:2] == (tuple(fn.shape), fn._version):
+        return hit2[2]
+    pk = mhc_det.pack_fn(fn)
+    _STATE["fn_packed"][key] = (tuple(fn.shape), fn._version, pk)
+    return pk
 
 
 def prebuild_cubin(out_dir: Path, arch: str = "sm_121a") -> Path:
@@ -179,14 +217,12 @@ def _eligible(x, residual, post_mix, res_mix, norm_weight) -> bool:
     return True
 
 
-def _run_fused(x, residual, post_mix, res_mix, pre_mix, fn, hc_scale, hc_base,
-               rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters,
-               norm_weight, norm_eps):
+def _run_mega(x, residual, post_mix, res_mix, pre_mix, fnp, hc_scale, hc_base,
+              rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters,
+              norm_weight, norm_eps, inplace: bool = True):
     import torch
-    from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
-    from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
 
-    fn_post_li, fn_coef, _, _ = _load_kernels()
+    _, _, _, _, fn_mega, _ = _load_kernels()
     x_c = x.contiguous()
     res_c = residual.contiguous()
     post_c = post_mix.contiguous()
@@ -196,7 +232,59 @@ def _run_fused(x, residual, post_mix, res_mix, pre_mix, fn, hc_scale, hc_base,
 
     t, hc, h = res_c.shape
     dev = res_c.device
-    resid_out = torch.empty_like(res_c)
+    resid_out = res_c if inplace else torch.empty_like(res_c)
+    layer_input = torch.empty(t, h, dtype=torch.bfloat16, device=dev)
+    next_pre = torch.empty(t, hc, dtype=torch.float32, device=dev)
+    post = torch.empty_like(next_pre)
+    comb = torch.empty(t, hc * hc, dtype=torch.float32, device=dev)
+
+    fn_mega.launch(
+        ((t + 15) // 16,), (256,), 0,
+        [(comb_c.data_ptr(), ctypes.c_void_p), (post_c.data_ptr(), ctypes.c_void_p),
+         (res_c.data_ptr(), ctypes.c_void_p), (x_c.data_ptr(), ctypes.c_void_p),
+         (pre_c.data_ptr() if pre_c is not None else 0, ctypes.c_void_p),
+         (nw_c.data_ptr(), ctypes.c_void_p), (fnp.data_ptr(), ctypes.c_void_p),
+         (hc_scale.contiguous().data_ptr(), ctypes.c_void_p),
+         (hc_base.contiguous().data_ptr(), ctypes.c_void_p),
+         (resid_out.data_ptr(), ctypes.c_void_p), (layer_input.data_ptr(), ctypes.c_void_p),
+         (post.data_ptr(), ctypes.c_void_p), (comb.data_ptr(), ctypes.c_void_p),
+         (next_pre.data_ptr(), ctypes.c_void_p), (t, ctypes.c_int),
+         (float(norm_eps), ctypes.c_float), (float(rms_eps), ctypes.c_float),
+         (float(hc_pre_eps), ctypes.c_float), (float(hc_sinkhorn_eps), ctypes.c_float),
+         (float(hc_post_alpha), ctypes.c_float), (int(sinkhorn_iters), ctypes.c_int)],
+        pdl=False,
+    )
+    return resid_out, post.unsqueeze(-1), comb.view(t, hc, hc), layer_input, next_pre
+
+
+def _run_fused(x, residual, post_mix, res_mix, pre_mix, fn, hc_scale, hc_base,
+               rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters,
+               norm_weight, norm_eps, inplace: bool = True, allow_mega: bool = True):
+    import torch
+    from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
+    from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
+
+    t = int(residual.shape[0])
+    if allow_mega and _STATE["mega_ok"] and t >= MEGA_MIN_T:
+        fnp = _packed_fn(fn)
+        if fnp is not None:
+            return _run_mega(
+                x, residual, post_mix, res_mix, pre_mix, fnp, hc_scale, hc_base,
+                rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters,
+                norm_weight, norm_eps, inplace=inplace,
+            )
+
+    fn_post_li, fn_coef, _, _, _, _ = _load_kernels()
+    x_c = x.contiguous()
+    res_c = residual.contiguous()
+    post_c = post_mix.contiguous()
+    comb_c = res_mix.contiguous()
+    pre_c = pre_mix.contiguous() if pre_mix is not None else None
+    nw_c = norm_weight.contiguous()
+
+    t, hc, h = res_c.shape
+    dev = res_c.device
+    resid_out = res_c if inplace else torch.empty_like(res_c)
     layer_input = torch.empty(t, h, dtype=torch.bfloat16, device=dev)
 
     fn_post_li.launch(
@@ -254,6 +342,7 @@ def _self_check(x, residual, post_mix, res_mix, pre_mix, fn, hc_scale, hc_base,
     got = _run_fused(
         xs, rs, ps, cs, prs, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
         hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters, norm_weight, norm_eps,
+        inplace=False, allow_mega=False,
     )
     for nm, ref, q in zip(("residual", "post", "comb", "layer_input", "next_pre"),
                           (r_ref, p_ref, c_ref, li_ref, np_ref), got):
@@ -262,7 +351,24 @@ def _self_check(x, residual, post_mix, res_mix, pre_mix, fn, hc_scale, hc_base,
         if not torch.equal(ri, qi):
             _disarm(f"self-check bitwise mismatch on {nm} (n={n})")
             return False
-    print(f"{LOG_ENGAGED} (n={n})", flush=True)
+    # Also verify single-pass mega kernel (T >= MEGA_MIN_T) against the exact same reference.
+    fnp = _packed_fn(fn)
+    if fnp is not None:
+        gm = _run_mega(
+            xs, rs.clone(), ps, cs, prs, fnp, hc_scale, hc_base, rms_eps, hc_pre_eps,
+            hc_sinkhorn_eps, hc_post_alpha, sinkhorn_iters, norm_weight, norm_eps, inplace=True,
+        )
+        res_ok = torch.equal(r_ref.contiguous().view(torch.int16), gm[0].contiguous().view(torch.int16))
+        p_err = float((p_ref - gm[1]).abs().max())
+        c_err = float((c_ref - gm[2]).abs().max())
+        li_rms = float((li_ref.float() - gm[3].float()).pow(2).mean().sqrt() / li_ref.float().pow(2).mean().sqrt().clamp_min(1e-12))
+        np_err = float((np_ref - gm[4]).abs().max())
+        if not (res_ok and p_err <= 2e-3 and c_err <= 2e-3 and np_err <= 2e-3 and li_rms <= 2e-3):
+            _STATE["mega_ok"] = False
+            print(f"dsv41: mhc prefill mega self-check failed (res_ok={res_ok}, p={p_err:.2e}, c={c_err:.2e}, np={np_err:.2e}, li_rms={li_rms:.2e}); post_li stays", flush=True)
+        else:
+            print(f"dsv41: mhc prefill mega self-check ok (n={n}, res=bit-exact, p={p_err:.2e}, c={c_err:.2e}, li_rms={li_rms:.2e}, min_t={MEGA_MIN_T})", flush=True)
+    print(f"dsv41: mhc prefill fused self-check bit-exact (n={n})", flush=True)
     return True
 
 
@@ -296,16 +402,16 @@ def _fused_or_stock(x, residual, post_mix, res_mix, pre_mix, fn, hc_scale, hc_ba
     return res, p, c, li, nxt
 
 
-def _run_post_only(x, residual, post_mix, res_mix):
+def _run_post_only(x, residual, post_mix, res_mix, inplace: bool = False):
     import torch
 
-    _, _, fn_post_only, _ = _load_kernels()
+    _, _, fn_post_only, _, _, _ = _load_kernels()
     x_c = x.contiguous()
     res_c = residual.contiguous()
     post_c = post_mix.contiguous()
     comb_c = res_mix.contiguous()
     t = res_c.shape[0]
-    resid_out = torch.empty_like(res_c)
+    resid_out = res_c if inplace else torch.empty_like(res_c)
     fn_post_only.launch(
         (t,), (256,), 0,
         [(comb_c.data_ptr(), ctypes.c_void_p), (post_c.data_ptr(), ctypes.c_void_p),
@@ -323,13 +429,37 @@ def _run_pre_only(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
     from vllm.model_executor.kernels.mhc.warmup import compute_mhc_pre_num_splits
     from vllm.utils.deep_gemm import tf32_hc_prenorm_gemm
 
-    _, fn_coef, _, fn_li_only = _load_kernels()
+    _, fn_coef, _, fn_li_only, _, fn_li_mega = _load_kernels()
     res_c = residual.contiguous()
     pre_c = pre_mix.contiguous() if pre_mix is not None else None
     nw_c = norm_weight.contiguous()
 
     t, hc, h = res_c.shape
     dev = res_c.device
+    if _STATE["mega_ok"] and t >= MEGA_MIN_T:
+        fnp = _packed_fn(fn)
+        if fnp is not None:
+            layer_input = torch.empty(t, h, dtype=torch.bfloat16, device=dev)
+            next_pre = torch.empty(t, hc, dtype=torch.float32, device=dev)
+            post = torch.empty_like(next_pre)
+            comb = torch.empty(t, hc * hc, dtype=torch.float32, device=dev)
+            fn_li_mega.launch(
+                ((t + 15) // 16,), (256,), 0,
+                [(res_c.data_ptr(), ctypes.c_void_p),
+                 (pre_c.data_ptr() if pre_c is not None else 0, ctypes.c_void_p),
+                 (nw_c.data_ptr(), ctypes.c_void_p), (fnp.data_ptr(), ctypes.c_void_p),
+                 (hc_scale.contiguous().data_ptr(), ctypes.c_void_p),
+                 (hc_base.contiguous().data_ptr(), ctypes.c_void_p),
+                 (layer_input.data_ptr(), ctypes.c_void_p),
+                 (post.data_ptr(), ctypes.c_void_p), (comb.data_ptr(), ctypes.c_void_p),
+                 (next_pre.data_ptr(), ctypes.c_void_p), (t, ctypes.c_int),
+                 (float(norm_eps), ctypes.c_float), (float(rms_eps), ctypes.c_float),
+                 (float(hc_pre_eps), ctypes.c_float), (float(hc_sinkhorn_eps), ctypes.c_float),
+                 (float(hc_post_alpha), ctypes.c_float), (int(sinkhorn_iters), ctypes.c_int)],
+                pdl=False,
+            )
+            return post.unsqueeze(-1), comb.view(t, hc, hc), layer_input, next_pre
+
     layer_input = torch.empty(t, h, dtype=torch.bfloat16, device=dev)
     fn_li_only.launch(
         (t,), (256,), 0,

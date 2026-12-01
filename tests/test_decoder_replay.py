@@ -1408,7 +1408,8 @@ class ForwardRewriteTests(unittest.TestCase):
 class WiringTests(unittest.TestCase):
     def test_sitecustomize_registers_the_patch(self) -> None:
         src = (PATCH / "sitecustomize.py").read_text()
-        self.assertIn('_patch("decoder_replay", _p_decoder_replay)', src)
+        self.assertIn('_on_import("vllm.v1.core.sched.scheduler", "decoder_replay_sched", _p_decoder_replay_sched)', src)
+        self.assertIn('_on_import("vllm.v1.worker.gpu_worker", "decoder_replay", _p_decoder_replay)', src)
         self.assertIn('raise _PatchSkip(f"{decoder_replay.ENV}=0")', src)
 
     def test_run_sh_forwards_and_defaults_the_env(self) -> None:
@@ -1497,8 +1498,8 @@ class WiringTests(unittest.TestCase):
 
     def test_prefix_end_fallback_wiring(self) -> None:
         site = (PATCH / "sitecustomize.py").read_text()
-        self.assertIn('_patch("prefix_end_fallback", _p_prefix_end_fallback)', site)
-        self.assertLess(site.index('_patch("prefix_end_fallback"'), site.index('_patch("decode_levers"'))
+        self.assertIn('_on_import("vllm.v1.core.sched.scheduler", "prefix_end_fallback", _p_prefix_end_fallback)', site)
+        self.assertLess(site.index('"prefix_end_fallback"'), site.index('"decode_levers"'))
         run = (ROOT / "run.sh").read_text()
         self.assertIn(f"  {pef.ENV}=\n", run)
         self.assertIn(f'{pef.ENV}="${{{pef.ENV}:-1}}"', run)
@@ -1515,8 +1516,8 @@ class WiringTests(unittest.TestCase):
 
     def test_prefix_reply_retain_wiring(self) -> None:
         site = (PATCH / "sitecustomize.py").read_text()
-        self.assertIn('_patch("prefix_reply_retain", _p_prefix_reply_retain)', site)
-        self.assertLess(site.index('_patch("prefix_reply_retain"'), site.index('_patch("decode_levers"'))
+        self.assertIn('_on_import("vllm.v1.core.sched.scheduler", "prefix_reply_retain", _p_prefix_reply_retain)', site)
+        self.assertLess(site.index('"prefix_reply_retain"'), site.index('"decode_levers"'))
         run = (ROOT / "run.sh").read_text()
         self.assertIn(f"  {prr.ENV}=\n", run)
         self.assertIn(f'{prr.ENV}="${{{prr.ENV}:-1}}"', run)

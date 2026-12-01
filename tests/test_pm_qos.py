@@ -75,7 +75,7 @@ class InstallTests(unittest.TestCase):
 class WiringTests(unittest.TestCase):
     def test_sitecustomize_installs_it(self):
         site = (ROOT / "docker/patch/sitecustomize.py").read_text()
-        self.assertIn('_patch("pm_qos", _p_pm_qos)', site)
+        self.assertIn('_on_import("vllm.v1.worker.gpu_worker", "pm_qos", _p_pm_qos)', site)
         self.assertIn("pm_qos.install()", site)
 
     def test_default_on_in_run_sh(self):
