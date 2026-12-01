@@ -337,6 +337,22 @@ def _install_mhc_prefill(env) -> None:
     print(f"dsv41: mhc prefill fused: {mhc_prefill.install()}", flush=True)
 
 
+def _install_dspark_mxfp4_moe(env) -> None:
+    if (env.get("DSV41_DSPARK_MXFP4_GEMV", "0") or "0") != "1":
+        return
+    import dspark_mxfp4_moe
+
+    print(f"dsv41: dspark mxfp4 moe: {dspark_mxfp4_moe.install(env)}", flush=True)
+
+
+def _install_dspark_per_batch_draft(env) -> None:
+    if (env.get("DSV41_DSPARK_PER_BATCH_DRAFT", "0") or "0") != "1":
+        return
+    import dspark_per_batch_draft
+
+    print(f"dsv41: dspark per-batch draft: {dspark_per_batch_draft.install(env)}", flush=True)
+
+
 def _install_dspark_adaptive(env) -> None:
     if (env.get("DSV41_DSPARK_ADAPTIVE", "0") or "0") != "1":
         return
@@ -373,6 +389,8 @@ def install(env=None) -> None:
         ("engram-wkv-tp", _install_engram_wkv_tp),
         ("moe-prefill-tc", _install_moe_prefill_tc),
         ("mhc-prefill", _install_mhc_prefill),
+        ("dspark-mxfp4-moe", _install_dspark_mxfp4_moe),
+        ("dspark-per-batch-draft", _install_dspark_per_batch_draft),
         ("dspark-adaptive", _install_dspark_adaptive),
         ("router-gemv", _install_router_gemv),
         ("main-proj-overlap", _install_main_proj_overlap),

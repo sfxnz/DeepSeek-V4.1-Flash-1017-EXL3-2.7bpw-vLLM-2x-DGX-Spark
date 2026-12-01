@@ -612,8 +612,8 @@ class KnobAndWiringTests(unittest.TestCase):
         for marker in (spc.LOG_ENGAGED, spc.LOG_DISARMED):
             self.assertEqual(src.count(marker), 2, marker)  # the constant + the one print (audit convention)
         site = (PATCH / "sitecustomize.py").read_text()
-        self.assertIn('_patch("sched_prefill_cap", _p_sched_prefill_cap)', site)
-        self.assertLess(site.index('_patch("decoder_replay"'), site.index('_patch("sched_prefill_cap"'))
+        self.assertIn('_on_import("vllm.v1.core.sched.async_scheduler", "sched_prefill_cap", _p_sched_prefill_cap)', site)
+        self.assertLess(site.index('"decoder_replay"'), site.index('"sched_prefill_cap"'))
         audit = (ROOT / "tools" / "engagement_audit.py").read_text()
         self.assertIn('"sched_prefill_cap.py": {"DSV41_SCHED_PREFILL_CAP": "2048"}', audit)
         run_sh = (ROOT / "run.sh").read_text()

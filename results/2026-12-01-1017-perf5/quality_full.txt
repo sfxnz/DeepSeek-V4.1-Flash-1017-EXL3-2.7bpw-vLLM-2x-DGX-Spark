@@ -1,0 +1,25 @@
+[nll] 40.2s {"passages": 40, "tokens_scored": 19828, "bos_id": 0, "mean_nll": 0.144748, "ppl": 1.1557, "run_means": [0.144748, 0.143789], "repeat_abs_delta": 0.000959, "repeat_max_passage_delta": 0.024203, "prefix_cache_hits_delta": 0.0}
+[decode] 33.1s {"prompts": 8, "tokens": 948, "median_abs_dlogprob": 0.00026, "p99_abs_dlogprob": 0.64912, "mean_abs_dlogprob": 0.05609, "gen_nll_prefill": 0.20117, "gen_nll_decode": 0.17413}
+[tools] 26.2s {"json_valid": {"k": 22, "n": 22, "rate": 1.0, "ci95": [0.8513, 1.0]}, "exact_args": {"k": 22, "n": 22, "rate": 1.0, "ci95": [0.8513, 1.0]}, "no_call": {"k": 8, "n": 8, "rate": 1.0, "ci95": [0.6756, 1.0]}}
+[needle] 147.6s {"found": 9, "total": 9}
+[selfcons] 44.9s {"prompts": 12, "max_tokens": 128, "identical": 5}
+[c2] 0.4s {"pass": true, "answers": ["323", "252"]}
+[vision] 0.3s {"pass": true, "content": "Red"}
+[gsm8k] 205.3s {"acc": {"k": 98, "n": 100, "rate": 0.98, "ci95": [0.93, 0.9945]}, "mean_completion_tokens": 187.2}
+[gsm8k_think] 140.1s {"acc": {"k": 38, "n": 40, "rate": 0.95, "ci95": [0.835, 0.9862]}, "mean_completion_tokens": 274.8}
+[mmlu] 60.6s {"acc": {"k": 210, "n": 228, "rate": 0.9211, "ci95": [0.8787, 0.9495]}}
+PASS vision value=Red limit=red
+PASS c2 value=['323', '252'] limit=None
+PASS nll.mean_nll value=0.144748 limit=0.15447
+PASS decode.median_abs_dlogprob value=0.00026 limit=0.05069
+PASS decode.gen_nll_prefill value=0.20117 limit=0.35876
+PASS selfcons.golden_hazard value=0.01621 limit=0.02852
+PASS selfcons.aa_hazard value=0.01357 limit=0.02852
+PASS tools.json_valid value=1.0 limit=1.0
+PASS tools.exact_args value=1.0 limit=1.0
+PASS tools.no_call value=1.0 limit=1.0
+PASS gsm8k.acc value=0.98 limit=0.97
+PASS gsm8k_think.acc value=0.95 limit=0.975
+PASS mmlu.acc value=0.9211 limit=0.9123
+PASS needle.found value=9 limit=9
+QUALITY {"mode": "full", "pass": true, "elapsed_s": 698.7, "nll": 0.144748, "nll_repeat_delta": 0.000959, "decode_median_dlp": 0.00026, "decode_gen_nll": 0.20117, "tools_exact": 1.0, "tools_json": 1.0, "tools_nocall": 1.0, "needle": 9, "selfcons_identical": 5, "selfcons_aa_hazard": 0.01357, "selfcons_golden_hazard": 0.01621, "gsm8k": 0.98, "gsm8k_think": 0.95, "mmlu": 0.9211, "c2": true, "vision": true}

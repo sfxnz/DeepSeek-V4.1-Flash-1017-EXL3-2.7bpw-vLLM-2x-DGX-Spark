@@ -14,7 +14,9 @@ if "/opt/dsv41-patch" not in sys.path:
 import os
 
 def _dsv41_is_mp_helper() -> bool:
-    """Skip vLLM/torch patching in Python multiprocessing helper subprocesses."""
+    """Skip vLLM/torch patching in helper subprocesses (mp helpers, humming nvrtc, opt-out)."""
+    if os.environ.get("DSV41_SKIP_SITECUSTOMIZE", "0") == "1":
+        return True
     try:
         cmd = open("/proc/self/cmdline", "rb").read()
     except OSError:
@@ -22,9 +24,85 @@ def _dsv41_is_mp_helper() -> bool:
     return (
         b"multiprocessing.resource_tracker" in cmd
         or b"multiprocessing.forkserver" in cmd
+        or b"humming.utils.nvrtc" in cmd
+        or b"humming.ops.utils" in cmd
     )
 
 _SKIP_MP_HELPER = _dsv41_is_mp_helper()
+
+# Set NCCL_GRAPH_MIXING_SUPPORT before libnccl loads (pure stdlib env, zero imports).
+if not _SKIP_MP_HELPER:
+    if (os.environ.get("DSV41_NCCL_EAGER_TWIN", "0") or "0") == "1":
+        os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
+    elif os.environ.get("NCCL_GRAPH_MIXING_SUPPORT") == "0":
+        os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "1"
+
+
+class _PostImportHook:
+    """Stdlib MetaPathFinder that fires monkey-patches only when their target module is imported.
+
+    Avoids eagerly importing torch/vllm/flashinfer/deep_gemm/tilelang/exllamav3/humming into
+    APIServer, EngineCore, and utility subprocesses (saves ~2+ GiB UMA and ~8-10s startup).
+    """
+
+    def __init__(self):
+        self.hooks: dict[str, list[tuple[str, object, bool]]] = {}
+        self._active: set[str] = set()
+
+    def register(self, mod_name: str, patch_name: str, fn, required: bool = False) -> None:
+        if _SKIP_MP_HELPER:
+            return
+        if mod_name in sys.modules:
+            _patch(patch_name, fn, required=required)
+            return
+        self.hooks.setdefault(mod_name, []).append((patch_name, fn, required))
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname not in self.hooks or fullname in self._active:
+            return None
+        self._active.add(fullname)
+        try:
+            idx = sys.meta_path.index(self)
+            spec = None
+            for finder in sys.meta_path[idx + 1 :]:
+                if hasattr(finder, "find_spec"):
+                    spec = finder.find_spec(fullname, path, target)
+                    if spec is not None:
+                        break
+            if spec is None or spec.loader is None:
+                return None
+            orig_loader = spec.loader
+            callbacks = self.hooks.pop(fullname, [])
+            if not callbacks:
+                return spec
+
+            class _WrappedLoader:
+                def __getattr__(self, name):
+                    return getattr(orig_loader, name)
+
+                def create_module(self, s):
+                    if hasattr(orig_loader, "create_module"):
+                        return orig_loader.create_module(s)
+                    return None
+
+                def exec_module(self, module):
+                    orig_loader.exec_module(module)
+                    for pname, pfn, preq in callbacks:
+                        _patch(pname, pfn, required=preq)
+
+            spec.loader = _WrappedLoader()
+            return spec
+        finally:
+            self._active.discard(fullname)
+
+
+_POST_IMPORT_HOOK = _PostImportHook()
+if not _SKIP_MP_HELPER:
+    sys.meta_path.insert(0, _POST_IMPORT_HOOK)
+
+
+def _on_import(mod_name: str, name: str, fn, required: bool = False) -> None:
+    _POST_IMPORT_HOOK.register(mod_name, name, fn, required=required)
 
 # Boot-log markers for tools/engagement_audit.py (run.sh post-ready audit).
 LOG_DISARMED = ("dsv41-patch FAIL", " skipped: ")
@@ -45,7 +123,7 @@ class _PatchAbsent(_PatchSkip):
 
 def _patch(name, fn, required=False):
     """Run one patch; print one 'dsv41-patch ok|skip|FAIL name' line to stderr."""
-    if _SKIP_MP_HELPER:
+    if globals().get("_SKIP_MP_HELPER", False):
         return
     try:
         detail = fn()
@@ -431,16 +509,17 @@ if not _SKIP_MP_HELPER:
 
         _os_fat_x._exit(1)
 
-# Load vLLM general plugins in every process (API, EngineCore, workers).
-# VLLM_PLUGINS=vllm_exl3 is not enough on this image: EngineCore can resolve
-# --quantization exl3 before load_general_plugins() runs.
+# Load vLLM general plugins lazily once vllm.config.model finishes importing
+# (avoids circular ImportError inside vllm_exl3.exl3 when triggered mid-import
+# of vllm.model_executor.layers.quantization, and avoids importing torch/vllm_exl3
+# in bare python3 subprocesses).
 def _p_load_general_plugins():
     from vllm.plugins import load_general_plugins
 
     load_general_plugins()
 
 
-_patch("load_general_plugins", _p_load_general_plugins)
+_on_import("vllm.config", "load_general_plugins", _p_load_general_plugins)
 
 # DSV4.1 mapper picks weight_scale vs weight_scale_inv from
 # quant_config.weight_block_size == [32, 32]. Exl3Config keeps that field
@@ -462,7 +541,7 @@ def _p_exl3_weight_block_size():
     Exl3Config.from_config = _exl3_from_config_with_block_size
 
 
-_patch("exl3_weight_block_size", _p_exl3_weight_block_size, required=True)
+_on_import("vllm_exl3.exl3", "exl3_weight_block_size", _p_exl3_weight_block_size, required=True)
 
 # DSv4 sparse-MLA mixed warmup still dummy-forwards through DeepGEMM paged-MQA
 # (block_kv must be 32 or 64) after autotune is disabled. Skip that warmup.
@@ -473,7 +552,7 @@ def _p_warmup_stubs():
     _kw.kernel_warmup = lambda worker: None
 
 
-_patch("warmup_stubs", _p_warmup_stubs, required=True)
+_on_import("vllm.model_executor.warmup.kernel_warmup", "warmup_stubs", _p_warmup_stubs, required=True)
 
 # Graph capture still dummy-forwards DeepGEMM paged-MQA unless the warmup
 # stubs above stay. Default serve sets DSV41_ALLOW_CUDA_GRAPHS=1 and
@@ -490,7 +569,7 @@ def _p_cudagraph_worker_stub():
         raise _PatchSkip("DSV41_ALLOW_CUDA_GRAPHS=1")
 
 
-_patch("cudagraph_worker_stub", _p_cudagraph_worker_stub)
+_on_import("vllm.v1.worker.gpu_worker", "cudagraph_worker_stub", _p_cudagraph_worker_stub)
 
 # mem-hygiene bundle (env-guarded no-ops when their envs are unset):
 # 1) fadvise DONTNEED on shard files after weight load — the GB10 driver
@@ -499,20 +578,20 @@ _patch("cudagraph_worker_stub", _p_cudagraph_worker_stub)
 # 2) torch.cuda.empty_cache() after long prefill chunks while MemAvailable is
 #    under the floor (DSV41_PREFILL_EMPTY_CACHE_TOKENS / _MEMAVAIL_GIB), held
 #    while a prompt is in flight (DSV41_PREFILL_EMPTY_CACHE_HOLD / _FLOOR_GIB / _GROWTH_MIB).
-if not _SKIP_MP_HELPER:
-    try:
-        from drop_page_cache import install as _install_dpc
+def _p_drop_page_cache():
+    from drop_page_cache import install as _install_dpc
 
-        _install_dpc()
-    except Exception as _dpc_err:
-        print(f"dsv41: drop-page-cache install skipped: {_dpc_err!r}", flush=True)
-if not _SKIP_MP_HELPER:
-    try:
-        from prefill_empty_cache import install as _install_pec
+    _install_dpc()
 
-        _install_pec()
-    except Exception as _pec_err:
-        print(f"dsv41: prefill-empty-cache install skipped: {_pec_err!r}", flush=True)
+
+def _p_prefill_empty_cache():
+    from prefill_empty_cache import install as _install_pec
+
+    _install_pec()
+
+
+_on_import("vllm.v1.worker.gpu_worker", "drop_page_cache", _p_drop_page_cache)
+_on_import("vllm.v1.worker.gpu_worker", "prefill_empty_cache", _p_prefill_empty_cache)
 
 
 # 3) One vllm_exl3 fat-expert scratch set for every row bucket and K instead of
@@ -529,7 +608,7 @@ def _p_fat_scratch_shared():
     return detail
 
 
-_patch("fat_scratch_shared", _p_fat_scratch_shared)
+_on_import("vllm.v1.worker.gpu_worker", "fat_scratch_shared", _p_fat_scratch_shared)
 
 
 # 4) Eager prefill steps (> 64 tokens): the attention output buffer is allocated after the indexer and
@@ -549,7 +628,7 @@ def _p_attn_out_defer():
     return detail
 
 
-_patch("attn_out_defer", _p_attn_out_defer)
+_on_import("vllm.models.deepseek_v4_1.attention", "attn_out_defer", _p_attn_out_defer)
 
 
 def _p_engram_post_inplace():
@@ -563,7 +642,7 @@ def _p_engram_post_inplace():
     return detail
 
 
-_patch("engram_post_inplace", _p_engram_post_inplace)
+_on_import("vllm.v1.worker.gpu_worker", "engram_post_inplace", _p_engram_post_inplace)
 
 # FlashInfer SM120 DSV4 decode is compiled only for page_block_size=64.
 # Upstream V4.1 hardcodes SWA pages to 32 (DeepGEMM paged-MQA).
@@ -585,25 +664,32 @@ def _p_swa_page_coerce():
     DeepseekV4SWACache.__init__ = _swa_init_sm120_page
 
 
-_patch("swa_page_coerce", _p_swa_page_coerce, required=True)
+_on_import("vllm.v1.attention.backends.mla.sparse_swa", "swa_page_coerce", _p_swa_page_coerce, required=True)
 
 # Indexer + compressed MLA share a packed KV group, so they must agree.
 # DeepGEMM paged-MQA asserts block_kv in {32, 64}; FlashInfer DSV4 decode
 # wants page 64. Upstream reports 128 on SM12, which then has no common size
 # if only the indexer is pinned to 64.
-def _p_kernel_block_sizes():
+def _p_kernel_block_sizes_idx():
     from sm120_page import indexer_kernel_block_sizes
-    from vllm.models.deepseek_v4_1.nvidia.flashinfer_sparse import (
-        DeepseekV4FlashInferMLASparseBackend,
-    )
     from vllm.v1.attention.backends.mla.indexer import DeepseekV4IndexerBackend
 
     _kbs = staticmethod(lambda: list(indexer_kernel_block_sizes()))
     DeepseekV4IndexerBackend.get_supported_kernel_block_sizes = _kbs
+
+
+def _p_kernel_block_sizes_mla():
+    from sm120_page import indexer_kernel_block_sizes
+    from vllm.models.deepseek_v4_1.nvidia.flashinfer_sparse import (
+        DeepseekV4FlashInferMLASparseBackend,
+    )
+
+    _kbs = staticmethod(lambda: list(indexer_kernel_block_sizes()))
     DeepseekV4FlashInferMLASparseBackend.get_supported_kernel_block_sizes = _kbs
 
 
-_patch("kernel_block_sizes", _p_kernel_block_sizes, required=True)
+_on_import("vllm.v1.attention.backends.mla.indexer", "kernel_block_sizes", _p_kernel_block_sizes_idx, required=True)
+_on_import("vllm.models.deepseek_v4_1.nvidia.flashinfer_sparse", "kernel_block_sizes_mla", _p_kernel_block_sizes_mla, required=True)
 
 # compress_ratio=2 at manager 64 yields extra_page_block_size=32. SM120
 # prefill (num_tokens>64) rejects that. Bump those specs to 128 so extra
@@ -644,7 +730,7 @@ def _p_extra_page_bump():
     DeepseekV4IndexerCache.get_kv_cache_spec = _idx_spec_extra_page
 
 
-_patch("extra_page_bump", _p_extra_page_bump, required=True)
+_on_import("vllm.models.deepseek_v4_1.attention", "extra_page_bump", _p_extra_page_bump, required=True)
 
 # Vision-on: keep hf_config.vision_max_n_token and vision_n_layers so VL
 # weights load. SM120 dual-cache prefill only instantiates SWA topk=128.
@@ -678,7 +764,7 @@ def _p_v41_config_vision():
     DeepseekV41Config.__init__ = _v41_cfg_init_vision
 
 
-_patch("v41_config_vision", _p_v41_config_vision)
+_on_import("vllm.transformers_utils.configs.deepseek_v41", "v41_config_vision", _p_v41_config_vision)
 
 # Image-width rewrites only matter with vision on.
 _lm_only = "--language-model-only" in sys.argv or os.environ.get("LANGUAGE_MODEL_ONLY", "0") == "1"
@@ -716,16 +802,17 @@ _patch("chat_encoder_1017", lambda: __import__("chat_encoder_1017").install(_VLL
 # snapshot. Default-off; self-disarms (one line, never a crash) when the
 # snapshot keeps the bf16 head. Halves the ~735 MB/call vocab-head weight
 # stream (5.35 ms/step bf16 pair, DRAFT-AUX-13MS lever #1).
-if not _SKIP_MP_HELPER:
-    try:
-        import os as _os_lmh
+def _p_lmhead_mxfp8():
+    import os as _os_lmh
 
-        from lmhead_mxfp8 import enabled_from_env as _lmh_enabled, install as _lmh_install
+    from lmhead_mxfp8 import enabled_from_env as _lmh_enabled, install as _lmh_install
 
-        if _lmh_enabled(_os_lmh.environ):
-            _lmh_install()
-    except Exception as _lmh_err:
-        print(f"dsv41: lm_head mxfp8 hook skipped: {_lmh_err!r}", flush=True)
+    if not _lmh_enabled(_os_lmh.environ):
+        raise _PatchSkip("DSV41_LMHEAD_MXFP8 is not 1")
+    _lmh_install()
+
+
+_on_import("vllm.v1.worker.gpu_worker", "lmhead_mxfp8", _p_lmhead_mxfp8)
 
 # DSpark Markov scale. 1 = stock sequential bias. 0 = parallel backbone drafts.
 def _p_dspark_markov_scale():
@@ -746,7 +833,7 @@ def _p_dspark_markov_scale():
         raise _PatchSkip("DSV41_DSPARK_MARKOV_SCALE=1")
 
 
-_patch("dspark_markov_scale", _p_dspark_markov_scale)
+_on_import("vllm.v1.worker.gpu_worker", "dspark_markov_scale", _p_dspark_markov_scale)
 
 # Optional decode-step census (draft graph, target forward, Engram staging).
 def _p_step_census():
@@ -760,7 +847,7 @@ def _p_step_census():
         raise _PatchSkip("DSV41_STEP_CENSUS is not 1")
 
 
-_patch("step_census", _p_step_census)
+_on_import("vllm.v1.worker.gpu_worker", "step_census", _p_step_census)
 
 # Decode MHC prenorm split-K: DeepGEMM heuristic returns 16 at m=6.
 def _p_mhc_decode_splits():
@@ -789,7 +876,7 @@ def _p_mhc_decode_splits():
         )
 
 
-_patch("mhc_decode_splits", _p_mhc_decode_splits)
+_on_import("vllm.v1.worker.gpu_worker", "mhc_decode_splits", _p_mhc_decode_splits)
 
 # Host LRU for disk Engram rows. Staging still hashes on GPU; this skips
 # NVMe pread+dequant on repeated file rows (overlapping n-grams).
@@ -840,7 +927,7 @@ def _p_engram_row_cache():
         raise _PatchSkip("DSV41_ENGRAM_CACHE is not 1")
 
 
-_patch("engram_row_cache", _p_engram_row_cache)
+_on_import("vllm.v1.worker.gpu_worker", "engram_row_cache", _p_engram_row_cache)
 
 # MHC prenorm: stock DeepGEMM uses 16 split-K at m=6. Forcing the TileLang
 # GEMM (n_splits=1) is a separate path from DSV41_MHC_DECODE_SPLITS.
@@ -859,7 +946,7 @@ def _p_mhc_no_deepgemm():
         raise _PatchSkip("DSV41_MHC_NO_DEEPGEMM is not 1")
 
 
-_patch("mhc_no_deepgemm", _p_mhc_no_deepgemm)
+_on_import("vllm.v1.worker.gpu_worker", "mhc_no_deepgemm", _p_mhc_no_deepgemm)
 
 # Greedy propose, softmax verify. Allocate draft_logits on greedy DSpark
 # and cache pre-temperature U+Markov logits, then argmax. Rejection then
@@ -1350,7 +1437,7 @@ def _p_ar_l2_prefetch():
     return state
 
 
-_patch("ar_l2_prefetch", _p_ar_l2_prefetch)
+_on_import("vllm.v1.worker.gpu_worker", "ar_l2_prefetch", _p_ar_l2_prefetch)
 
 
 # PM QoS CPU wake-up latency request for the serve's lifetime (docker/patch/pm_qos.py).
@@ -1365,7 +1452,7 @@ def _p_pm_qos():
     return state
 
 
-_patch("pm_qos", _p_pm_qos)
+_on_import("vllm.v1.worker.gpu_worker", "pm_qos", _p_pm_qos)
 
 
 # Double-buffered O_DIRECT safetensors loader + DSpark/VL shard filter (docker/patch/odirect_loader.py).
@@ -1380,11 +1467,11 @@ def _p_odirect_loader():
     return state
 
 
-_patch("odirect_loader", _p_odirect_loader)
+_on_import("vllm.v1.worker.gpu_worker", "odirect_loader", _p_odirect_loader)
 
 
 # NCCL graph mixing off behind an eager-only twin communicator (docker/patch/nccl_eager_twin.py).
-# Runs at interpreter start, before any NCCL communicator exists in this process.
+# Env var NCCL_GRAPH_MIXING_SUPPORT is already set at top level; hook fires when cuda_communicator loads.
 def _p_nccl_eager_twin():
     import nccl_eager_twin
 
@@ -1396,7 +1483,7 @@ def _p_nccl_eager_twin():
     return state
 
 
-_patch("nccl_eager_twin", _p_nccl_eager_twin)
+_on_import("vllm.distributed.device_communicators.cuda_communicator", "nccl_eager_twin", _p_nccl_eager_twin)
 
 
 # Prompt-end SWA prefix-cache fallback (docker/patch/prefix_end_fallback.py):
@@ -1412,7 +1499,7 @@ def _p_prefix_end_fallback():
     return state
 
 
-_patch("prefix_end_fallback", _p_prefix_end_fallback)
+_on_import("vllm.v1.core.sched.scheduler", "prefix_end_fallback", _p_prefix_end_fallback)
 
 
 # Decode-filled SWA blocks in the prefix cache (docker/patch/prefix_reply_retain.py):
@@ -1427,22 +1514,33 @@ def _p_prefix_reply_retain():
     return state
 
 
-_patch("prefix_reply_retain", _p_prefix_reply_retain)
+_on_import("vllm.v1.core.sched.scheduler", "prefix_reply_retain", _p_prefix_reply_retain)
 
 
 # Decoder-side SWA bounded replay, the CED prefill skip (docker/patch/decoder_replay.py):
-# DSV41_DECODER_REPLAY_ROWS=W (2670 exact, 128 upstream approximate, 0 off). Installs the
-# worker side and the scheduler's SWA prefix-cache guard together, or neither.
-def _p_decoder_replay():
+# DSV41_DECODER_REPLAY_ROWS=W (2670 exact, 128 upstream approximate, 0 off). Scheduler
+# side installs cleanly in EngineCore without importing GPU/model modules; worker side
+# installs in GPU Worker processes.
+def _p_decoder_replay_sched():
     import decoder_replay
 
-    state = decoder_replay.install()
+    state = decoder_replay.install_scheduler()
     if state == "off":
         raise _PatchSkip(f"{decoder_replay.ENV}=0")
     return state
 
 
-_patch("decoder_replay", _p_decoder_replay)
+def _p_decoder_replay():
+    import decoder_replay
+
+    state = decoder_replay.install_worker()
+    if state == "off":
+        raise _PatchSkip(f"{decoder_replay.ENV}=0")
+    return state
+
+
+_on_import("vllm.v1.core.sched.scheduler", "decoder_replay_sched", _p_decoder_replay_sched)
+_on_import("vllm.v1.worker.gpu_worker", "decoder_replay", _p_decoder_replay)
 
 
 # Prefill sharing for concurrent sessions (docker/patch/sched_prefill_cap.py): DSV41_SCHED_PREFILL_CAP=X
@@ -1460,8 +1558,52 @@ def _p_sched_prefill_cap():
     return state
 
 
-_patch("sched_prefill_cap", _p_sched_prefill_cap)
+_on_import("vllm.v1.core.sched.async_scheduler", "sched_prefill_cap", _p_sched_prefill_cap)
 
 
 # Env-gated decode levers (docker/patch/decode_levers.py; each is off by default).
-_patch("decode_levers", lambda: __import__("decode_levers").install())
+_on_import("vllm.v1.worker.gpu_worker", "decode_levers", lambda: __import__("decode_levers").install())
+
+
+# Hide EngineCore post-init module imports behind Worker weight loading (saves ~9-12s cold start).
+def _p_engine_core_prewarm():
+    import functools
+    import importlib
+    import threading
+    from vllm.v1.engine.core import EngineCore
+
+    if getattr(EngineCore.__init__, "_dsv41_prewarm", False):
+        return "already installed"
+
+    orig_init = EngineCore.__init__
+
+    def _prewarm_worker():
+        for mod in (
+            "vllm.v1.core.kv_cache_utils",
+            "vllm.v1.core.sched.scheduler",
+            "vllm.v1.core.sched.async_scheduler",
+            "vllm.v1.structured_output",
+            "vllm.models.deepseek_v4_1.nvidia.model",
+        ):
+            try:
+                importlib.import_module(mod)
+            except Exception:
+                pass
+
+    @functools.wraps(orig_init)
+    def wrapped_init(self, *args, **kwargs):
+        # Delay 4s so Worker processes finish spawning before EngineCore uses idle CPU cores.
+        timer = threading.Timer(4.0, _prewarm_worker)
+        timer.daemon = True
+        timer.start()
+        try:
+            return orig_init(self, *args, **kwargs)
+        finally:
+            timer.cancel()
+
+    wrapped_init._dsv41_prewarm = True
+    EngineCore.__init__ = wrapped_init
+    return "armed"
+
+
+_on_import("vllm.v1.engine.core", "engine_core_prewarm", _p_engine_core_prewarm)

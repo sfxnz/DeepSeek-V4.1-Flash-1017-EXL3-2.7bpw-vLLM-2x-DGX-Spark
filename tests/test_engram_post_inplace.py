@@ -301,7 +301,7 @@ class InstallTests(unittest.TestCase):
         self.assertIn("  DSV41_ENGRAM_POST_INPLACE=\n", run)
         self.assertIn("  DSV41_ENGRAM_WKV_ROWS=0\n", run)
         self.assertIn("    DSV41_ENGRAM_POST_INPLACE: 1\n", (ROOT / "recipe.yaml").read_text())
-        self.assertIn('_patch("engram_post_inplace", _p_engram_post_inplace)', (PATCH / "sitecustomize.py").read_text())
+        self.assertIn('_on_import("vllm.v1.worker.gpu_worker", "engram_post_inplace", _p_engram_post_inplace)', (PATCH / "sitecustomize.py").read_text())
 
 
 if __name__ == "__main__":

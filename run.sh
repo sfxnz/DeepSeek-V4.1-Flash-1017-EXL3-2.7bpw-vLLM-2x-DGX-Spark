@@ -5,7 +5,7 @@ set -euo pipefail
 # BEGIN generated from recipe.yaml — edit recipe.yaml and run kit/render.py
 MODEL="${MODEL:-sfxnz/DeepSeek-V4.1-Flash-1017-EXL3}"
 SERVED_NAME="${SERVED_NAME:-deepseek-ai/DeepSeek-V4.1-Flash-1017}"
-IMAGE="${IMAGE:-dsv41-flash-exl3-sm121:e19-perf4}"
+IMAGE="${IMAGE:-dsv41-flash-exl3-sm121:e20-perf5}"
 CONTAINER_NAME="${CONTAINER_NAME:-dsv41-flash-exl3}"
 PORT="${PORT:-8000}"
 API_GATEWAY="${API_GATEWAY:-1}"
@@ -27,12 +27,12 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-500000}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-4}"
 UTIL="${UTIL:-0.75}"
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-fp8}"
-KV_CACHE_MEMORY="${KV_CACHE_MEMORY:-5368709120}"
+KV_CACHE_MEMORY="${KV_CACHE_MEMORY:-6442450944}"
 DSV41_KV_PACKED_GROUPS="${DSV41_KV_PACKED_GROUPS:-1}"
 BLOCK_SIZE="${BLOCK_SIZE:-64}"
 PREFIX_CACHE_RETENTION_INTERVAL="${PREFIX_CACHE_RETENTION_INTERVAL:-4096}"
-NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-3}"
-NUM_SPECULATIVE_TOKENS_PER_BATCH="${NUM_SPECULATIVE_TOKENS_PER_BATCH:-1-2:5,3-4:3}"
+NUM_SPECULATIVE_TOKENS="${NUM_SPECULATIVE_TOKENS:-5}"
+NUM_SPECULATIVE_TOKENS_PER_BATCH="${NUM_SPECULATIVE_TOKENS_PER_BATCH:-0}"
 SPEC="${SPEC:-dspark}"
 LOAD_FORMAT="${LOAD_FORMAT:-auto}"
 QUANTIZATION="${QUANTIZATION:-exl3}"
@@ -64,15 +64,19 @@ DSV41_ENGRAM_PREFILL_DIRECT="${DSV41_ENGRAM_PREFILL_DIRECT:-1}"
 DSV41_LMHEAD_MXFP8="${DSV41_LMHEAD_MXFP8:-1}"
 DSV41_STREAM_FEED="${DSV41_STREAM_FEED:-1}"
 DSV41_ODIRECT_LOAD="${DSV41_ODIRECT_LOAD:-1}"
+DSV41_ODIRECT_COLOAD="${DSV41_ODIRECT_COLOAD:-1}"
 DSV41_WOA_PREPACK="${DSV41_WOA_PREPACK:-1}"
 DSV41_DSPARK_SPARSE_MARKOV="${DSV41_DSPARK_SPARSE_MARKOV:-1}"
 DSV41_DSPARK_SPARSE_MARKOV_TOPK="${DSV41_DSPARK_SPARSE_MARKOV_TOPK:-1024}"
 DSV41_DSPARK_ADAPTIVE="${DSV41_DSPARK_ADAPTIVE:-1}"
+DSV41_DSPARK_MXFP4_GEMV="${DSV41_DSPARK_MXFP4_GEMV:-1}"
+DSV41_DSPARK_PER_BATCH_DRAFT="${DSV41_DSPARK_PER_BATCH_DRAFT:-0}"
 DSV41_P2B_COOP="${DSV41_P2B_COOP:-2}"
 DSV41_DENSE_GEMV="${DSV41_DENSE_GEMV:-1}"
 DSV41_MHC_DET_SPLITS="${DSV41_MHC_DET_SPLITS:-16}"
 DSV41_MHC_DET_OVERLAP="${DSV41_MHC_DET_OVERLAP:-1}"
 DSV41_ENGRAM_NATIVE_STAGE="${DSV41_ENGRAM_NATIVE_STAGE:-1}"
+DSV41_ENGRAM_NATIVE_MAX_TOKENS="${DSV41_ENGRAM_NATIVE_MAX_TOKENS:-32}"
 DSV41_ENGRAM_EARLY_HASH="${DSV41_ENGRAM_EARLY_HASH:-1}"
 DSV41_ENGRAM_WKV_TP="${DSV41_ENGRAM_WKV_TP:-1}"
 DSV41_ATTN_T2R_DEDUP="${DSV41_ATTN_T2R_DEDUP:-1}"
@@ -82,12 +86,16 @@ DSV41_MOE_PREP_FUSED="${DSV41_MOE_PREP_FUSED:-1}"
 DSV41_CANDIDATE_MASK_BOUNDED="${DSV41_CANDIDATE_MASK_BOUNDED:-1}"
 DSV41_INDEXER_WP_GEMV="${DSV41_INDEXER_WP_GEMV:-1}"
 DSV41_MOE_PREFILL_TC="${DSV41_MOE_PREFILL_TC:-1}"
+DSV41_MOE_PREFILL_BF16_OUT="${DSV41_MOE_PREFILL_BF16_OUT:-1}"
 DSV41_MHC_PREFILL_FUSED="${DSV41_MHC_PREFILL_FUSED:-1}"
+DSV41_SHORT_PROMPT_GRAPH_SIZE="${DSV41_SHORT_PROMPT_GRAPH_SIZE:-32}"
 DSV41_DECODER_REPLAY_ROWS="${DSV41_DECODER_REPLAY_ROWS:-2670}"
 DSV41_PREFIX_END_FALLBACK="${DSV41_PREFIX_END_FALLBACK:-1}"
 DSV41_PREFIX_REPLY_RETAIN="${DSV41_PREFIX_REPLY_RETAIN:-1}"
 DSV41_SCHED_PREFILL_CAP="${DSV41_SCHED_PREFILL_CAP:-2048}"
 DSV41_SCHED_DECODE_STEPS="${DSV41_SCHED_DECODE_STEPS:-1}"
+DSV41_NCCL_EAGER_TWIN="${DSV41_NCCL_EAGER_TWIN:-1}"
+DSV41_NCCL_GRAPH_MAX_CTAS="${DSV41_NCCL_GRAPH_MAX_CTAS:-4}"
 NCCL_BUFFSIZE="${NCCL_BUFFSIZE:-1048576}"
 NCCL_LL128_BUFFSIZE="${NCCL_LL128_BUFFSIZE:-262144}"
 NCCL_PROTO="${NCCL_PROTO:-^LL128}"
@@ -178,6 +186,7 @@ FORWARD_ENVS=(
   DSV41_MOE_PREFILL_TC=
   DSV41_MOE_PREFILL_TC_MIN_ROWS=
   DSV41_MOE_PREFILL_TC_VERIFY=
+  DSV41_MOE_PREFILL_BF16_OUT=
   DSV41_MHC_PREFILL_FUSED=
   DSV41_CANDIDATE_MASK_BOUNDED=
   DSV41_CANDIDATE_MASK_VERIFY=
@@ -214,6 +223,9 @@ FORWARD_ENVS=(
   DSV41_DSPARK_ADAPTIVE=
   DSV41_DSPARK_TAU=
   DSV41_DSPARK_VERIFY_MAX=
+  DSV41_DSPARK_MXFP4_GEMV=
+  DSV41_DSPARK_MXFP4_GEMV_VERIFY=1
+  DSV41_DSPARK_PER_BATCH_DRAFT=
   DSV41_MLA_IO_WARPS=0
   DSV41_MLA_CHUNKS_PER_BLOCK=0
   DSV41_DENSE_DG_SMALLM=0
@@ -247,7 +259,8 @@ FORWARD_ENVS=(
   DSV41_ALLOW_CUDA_GRAPHS=
   VLLM_USE_BREAKABLE_CUDAGRAPH=
   VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN=256
-  DSV41_NCCL_EAGER_TWIN=0
+  DSV41_NCCL_EAGER_TWIN=
+  DSV41_NCCL_GRAPH_MAX_CTAS=
   DSV41_PM_QOS_US=
   DSV41_AR_L2_PREFETCH=0
   DSV41_AR_L2_PREFETCH_MIB=
@@ -262,6 +275,7 @@ FORWARD_ENVS=(
   NCCL_IB_MERGE_NICS=
   DSV41_JIT_CACHE_DIR=/cache/jit/dsv41
   DSV41_ODIRECT_LOAD=1
+  DSV41_ODIRECT_COLOAD=
 )
 for fwd in "${FORWARD_ENVS[@]}"; do
   fwd_name="${fwd%%=*}"
@@ -385,8 +399,13 @@ if [[ "$MAX_NUM_SEQS" -gt 4 && "$FORCE_UNSAFE_CTX" != 1 ]]; then
   echo "MAX_NUM_SEQS=$MAX_NUM_SEQS exceeds 4 on this pin. The 3.875 GiB KV pool is sized for 4 sessions of ~500K tokens with packed KV groups (DSV41_KV_PACKED_GROUPS=1). FORCE_UNSAFE_CTX=1 overrides." >&2
   exit 1
 fi
-if [[ "$KV_CACHE_MEMORY" -gt 8589934592 && "$FORCE_UNSAFE_CTX" != 1 ]]; then
-  echo "KV_CACHE_MEMORY=$KV_CACHE_MEMORY exceeds the 8 GiB cap 8589934592. The 2.70 bpw pack loads 97.73 GiB per rank. The 3.875 GiB default (4160749568) with packed KV groups holds 4 sessions of ~500K tokens; on boot D1 (2 seqs, 1M window, stock groups) it left ~4.3 GiB MemAvailable on the head after the smokes. FORCE_UNSAFE_CTX=1 overrides." >&2
+# Physical UMA KV guard: total usable RAM minus ~100 GiB (97.7 GiB weights + OS/runtime floor).
+# Avoids arbitrary low caps while rejecting configurations that physically cannot fit in UMA.
+mem_total_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 134217728)"
+max_phys_kv_bytes=$(( mem_total_kb * 1024 - 107374182400 ))
+if (( max_phys_kv_bytes < 8589934592 )); then max_phys_kv_bytes=8589934592; fi
+if [[ "$KV_CACHE_MEMORY" -gt "$max_phys_kv_bytes" && "$FORCE_UNSAFE_CTX" != 1 ]]; then
+  echo "KV_CACHE_MEMORY=$KV_CACHE_MEMORY exceeds physical UMA headroom (${max_phys_kv_bytes} B after ~100 GiB weights and OS floor). FORCE_UNSAFE_CTX=1 overrides." >&2
   exit 1
 fi
 if [[ "$SPEC" == dspark && ! "$NUM_SPECULATIVE_TOKENS" =~ ^[1-5]$ && "$FORCE_UNSAFE_CTX" != 1 ]]; then
@@ -432,7 +451,11 @@ if [[ -z "${COMPILATION_CONFIG:-}" ]]; then
   capture_sizes=(1)
   for ((s = 1; s <= MAX_NUM_SEQS; s++)); do
     if [[ -n "$NUM_SPECULATIVE_TOKENS_PER_BATCH" ]]; then
-      capture_sizes+=($((s * spec_k)))
+      if [[ "${DSV41_DSPARK_PER_BATCH_DRAFT:-0}" == "1" ]]; then
+        capture_sizes+=($((s * spec_tier_k[s])))
+      else
+        capture_sizes+=($((s * spec_k)))
+      fi
       for ((c = s; c <= MAX_NUM_SEQS; c++)); do
         capture_sizes+=($((s * (spec_tier_k[c] + 1))))
       done
@@ -440,6 +463,9 @@ if [[ -z "${COMPILATION_CONFIG:-}" ]]; then
       capture_sizes+=($((s * spec_k)) $((s * (spec_k + 1))))
     fi
   done
+  if [[ "${DSV41_SHORT_PROMPT_GRAPH_SIZE:-0}" -gt 0 ]]; then
+    capture_sizes+=("$DSV41_SHORT_PROMPT_GRAPH_SIZE")
+  fi
   capture_list="$(printf '%s\n' "${capture_sizes[@]}" | awk '$1 > 0' | sort -nu | paste -sd, -)"
   COMPILATION_CONFIG='{"cudagraph_mode":"FULL_AND_PIECEWISE","cudagraph_capture_sizes":['"$capture_list"'],"custom_ops":["all"]}'
 fi
@@ -491,7 +517,11 @@ ensure_image() {
   log "Ensuring image $IMAGE"
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     if [[ "${AUTO_BUILD_IMAGE:-1}" == "1" && "${ROLE:-}" != "worker" && -f "$SCRIPT_DIR/docker/Dockerfile" ]]; then
-      if [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e19-perf4" && -f "$SCRIPT_DIR/docker/Dockerfile.e19" ]] \
+      if [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e20-perf5" && -f "$SCRIPT_DIR/docker/Dockerfile.e20" ]] \
+        && docker image inspect "dsv41-flash-exl3-sm121:e19-perf4" >/dev/null 2>&1; then
+        log "Building $IMAGE (layered on e19-perf4 via docker/Dockerfile.e20)"
+        docker build --memory 24g --memory-swap 24g -f "$SCRIPT_DIR/docker/Dockerfile.e20" -t "$IMAGE" "$SCRIPT_DIR/docker"
+      elif [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e19-perf4" && -f "$SCRIPT_DIR/docker/Dockerfile.e19" ]] \
         && docker image inspect "dsv41-flash-exl3-sm121:e18-perf3" >/dev/null 2>&1; then
         log "Building $IMAGE (layered on e18-perf3 via docker/Dockerfile.e19)"
         docker build --memory 24g --memory-swap 24g -f "$SCRIPT_DIR/docker/Dockerfile.e19" -t "$IMAGE" "$SCRIPT_DIR/docker"
@@ -646,7 +676,7 @@ start_local() {
   img_id="$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null | sed 's/^sha256://' | cut -c1-12 || true)"
   img_id="${img_id:-default}"
   jit_host="${JIT_CACHE_DIR}/${img_id}"
-  mkdir -p "$jit_host"/{triton,vllm,flashinfer,inductor,nv,tilelang,deepgemm,dsv41}
+  mkdir -p "$jit_host"/{triton,vllm,flashinfer,inductor,nv,tilelang,deepgemm,cutedsl,dsv41}
 
   # The model is always a local snapshot path (resolve_model), so the
   # container gets no Hub token and no Hub access.
@@ -660,6 +690,8 @@ start_local() {
     -e "CUDA_CACHE_PATH=/cache/jit/nv"
     -e "TILELANG_CACHE_DIR=/cache/jit/tilelang"
     -e "DG_JIT_CACHE_DIR=/cache/jit/deepgemm"
+    -e "CUTE_DSL_CACHE_DIR=/cache/jit/cutedsl"
+    -e "MALLOC_MMAP_THRESHOLD_=131072"
     -e "TORCH_CUDA_ARCH_LIST=12.1a"
     -e "FLASHINFER_CUDA_ARCH_LIST=12.1a"
     -e "FLASHINFER_DISABLE_VERSION_CHECK=1"
@@ -917,35 +949,36 @@ wait_worker_launch() {
   log "No '$WORKER_LAUNCH_MARK' in the worker log after 120s. Starting head anyway."
 }
 
-# Wait for 127.0.0.1:$1/health and /v1/models (listing SERVED_NAME) while container $2 runs: $3 polls 1 s apart.
+# Wait for 127.0.0.1:$1/health and /v1/models (listing SERVED_NAME) while container $2 runs: $3 s timeout (0.25 s polls).
 wait_ready() {
-  local port="$1" name="$2" polls="$3" i body st
+  local port="$1" name="$2" polls="$3" i body st max_ticks
+  max_ticks=$((polls * 4))
   log "Waiting for http://127.0.0.1:${port}/health and /v1/models"
-  for i in $(seq 1 "$polls"); do
+  for i in $(seq 1 "$max_ticks"); do
     if curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
       body="$(curl -sf "http://127.0.0.1:${port}/v1/models" || true)"
       if [[ -n "$body" && "$body" == *"$SERVED_NAME"* ]]; then
-        log "Ready → http://127.0.0.1:${port}/v1  (context=$MAX_MODEL_LEN)"
+        log "Ready -> http://127.0.0.1:${port}/v1  (context=$MAX_MODEL_LEN)"
         printf '%s\n' "$body"
         echo
         return 0
       fi
     fi
-    if ! docker ps --format '{{.Names}}' | grep -qx "$name"; then
+    if (( i % 4 == 0 )) && ! docker ps --format '{{.Names}}' | grep -qx "$name"; then
       echo "Container exited early: $name. Logs:" >&2
       docker logs "$name" 2>&1 | tail -120 >&2
       exit 1
     fi
-    if [[ "$WORKER_STARTED" == 1 ]] && (( i % 12 == 0 )); then
+    if [[ "$WORKER_STARTED" == 1 ]] && (( i % 48 == 0 )); then
       st=0
       worker_state || st=$?
       if [[ "$st" == 1 ]]; then
         fail_worker_exited
       fi
     fi
-    sleep 1
-    if (( i % 60 == 0 )); then
-      log "still loading... (${i}s) - docker logs -f $name"
+    sleep 0.25
+    if (( i % 240 == 0 )); then
+      log "still loading... ($((i / 4))s) - docker logs -f $name"
     fi
   done
   echo "Timed out waiting for API. Recent logs:" >&2
@@ -953,13 +986,9 @@ wait_ready() {
   exit 1
 }
 
-# API_GATEWAY=1, once vLLM answers on 127.0.0.1:VLLM_PORT: the DeepSeek API gateway on PORT, from the serve
-# image without its sitecustomize (that imports vLLM and torch). Read-only mounts: the gateway source, the
-# unpacked wheel (PYTHONPATH) and the HF hub at the head's container path, so the pack's tokenizer.json
-# symlink resolves (the hub only: the cache's token file stays out). No GPU. The memory cap bounds image
-# bursts; Docker restarts a gateway that crashes or is OOM-killed, at most 3 times (never at daemon start).
-# Its /health is 200 only while vLLM's is; a gateway that is not ready within a minute fails the boot.
-start_gateway() {
+# API_GATEWAY=1: start the DeepSeek API gateway on PORT in parallel with vLLM boot (its /health proxies
+# upstream and returns 502 until vLLM is ready), then wait_gateway_ready confirms /health + /v1/models.
+start_gateway_bg() {
   [[ "$API_GATEWAY" == 1 ]] || return 0
   ensure_gateway
   # A fixed mmap threshold returns large freed buffers (decoded images) to the OS: with glibc's dynamic threshold
@@ -973,7 +1002,7 @@ start_gateway() {
     docker rm -f "$GATEWAY_CONTAINER_NAME" >/dev/null
   fi
   GATEWAY_STARTED=1
-  log "Starting $GATEWAY_CONTAINER_NAME: the DeepSeek API on port $PORT in front of $DSV41_GATEWAY_UPSTREAM"
+  log "Starting $GATEWAY_CONTAINER_NAME in parallel: the DeepSeek API on port $PORT in front of $DSV41_GATEWAY_UPSTREAM"
   docker run -d \
     --name "$GATEWAY_CONTAINER_NAME" \
     --restart on-failure:3 \
@@ -992,6 +1021,13 @@ start_gateway() {
     --port "$PORT" \
     --tokenizer "$SNAPSHOT_IN_CONTAINER/tokenizer.json" \
     --served-model-name "$SERVED_NAME"
+}
+
+start_gateway() {
+  [[ "$API_GATEWAY" == 1 ]] || return 0
+  if [[ "$GATEWAY_STARTED" != 1 ]]; then
+    start_gateway_bg
+  fi
   wait_ready "$PORT" "$GATEWAY_CONTAINER_NAME" 60
 }
 
@@ -1026,10 +1062,11 @@ audit_engagement() {
 # First-request JIT (Triton, CuTeDSL, TileLang mHC split buckets) off the user's TTFT. Nonce prompts stay out of the prefix cache.
 warmup() {
   [[ "$WARMUP" == 1 ]] || return 0
-  local vision_args=()
+  local vision_args=() warmup_args=()
   [[ "$LANGUAGE_MODEL_ONLY" == 1 ]] && vision_args=(--no-vision)
-  log "Warmup: greedy, t=0.7, ~3k/~1k/~300-token nonce prefills and a small image"
-  python3 "$SCRIPT_DIR/tools/warmup.py" --url "http://127.0.0.1:${PORT}/v1/chat/completions" --model "$SERVED_NAME" "${vision_args[@]}" \
+  [[ "${DSV41_MHC_PREFILL_FUSED:-0}" == 1 ]] && warmup_args+=(--skip-mhc-buckets)
+  log "Warmup: greedy, t=0.7, nonce prefill and a small image (${vision_args[*]} ${warmup_args[*]:-full})"
+  python3 "$SCRIPT_DIR/tools/warmup.py" --url "http://127.0.0.1:${PORT}/v1/chat/completions" --model "$SERVED_NAME" "${vision_args[@]}" "${warmup_args[@]}" \
     || echo "WARNING: warmup failed. The serve is up; the first requests pay the JIT." >&2
 }
 
@@ -1059,6 +1096,7 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
       COMPILATION_CONFIG MAX_NUM_BATCHED_TOKENS FORCE_UNSAFE_CTX FORCE_UNSAFE_ENGRAM
       FORCE_UNSAFE_QUANT LOAD_FORMAT QUANTIZATION SNAPSHOT_SHA HF_CACHE MODEL EXTRA_ARGS
       MM_PROCESSOR_CACHE_GB PREFIX_CACHE_RETENTION_INTERVAL API_GATEWAY VLLM_PORT DROP_HOST_CACHES
+      DSV41_SHORT_PROMPT_GRAPH_SIZE
     )
     worker_env="ROLE=worker ORCHESTRATE=0 DSV41_PATCH_DIR=\$HOME/$WORKER_PATCH_DIR"
     for name in "${worker_config[@]}" "${FORWARD_ENVS[@]%%=*}"; do
@@ -1094,6 +1132,7 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
   fi
   HEAD_STARTED=1
   start_local 0
+  start_gateway_bg
   wait_ready "$VLLM_API_PORT" "$CONTAINER_NAME" 3600
   start_gateway
   trap - EXIT INT
@@ -1105,6 +1144,7 @@ elif [[ "$ROLE" == "worker" ]]; then
   log "Worker rank 1 is up. Head should start next."
 else
   start_local 0
+  start_gateway_bg
   wait_ready "$VLLM_API_PORT" "$CONTAINER_NAME" 3600
   start_gateway
   audit_engagement

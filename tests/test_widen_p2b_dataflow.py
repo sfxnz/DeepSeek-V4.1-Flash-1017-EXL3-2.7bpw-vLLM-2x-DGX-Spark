@@ -275,11 +275,16 @@ class DataflowWiringTests(unittest.TestCase):
         self.assertEqual(stages[2], stages[1] + ["widen_p2b_kbits"])
         self.assertEqual(stages[3], stages[2] + ["widen_p2b_rows"])
         labels = [re.search(r'LABEL dsv41.recipe.patches="([^"]+)"', df).group(1).split(",") for df in (full, e14, e15, e16)]
-        self.assertEqual(labels[0], labels[3])
+        # docker/Dockerfile (e20-perf5) supersedes e16's rows->rows32 and moe_prefill_tc->moe_prefill_tc_bf16 and adds later stages.
+        e20 = (ROOT / "docker/Dockerfile.e20").read_text()
+        e20_label = re.search(r'LABEL dsv41.recipe.patches="([^"]+)"', e20).group(1).split(",")
+        self.assertEqual(labels[0], e20_label)
+        self.assertEqual(labels[0][:9], labels[3][:9])
+        self.assertEqual(labels[0][9], "rows32")
         self.assertEqual([x for x in labels[2] if x != "kbits"], labels[1])
         self.assertEqual(labels[2][labels[2].index("dataflow") + 1], "kbits")
         checks = [re.search(r'python3 -c "(import torch, vllm_exl3, vllm_exl3_c;.*)"', df).group(1) for df in (full, e16)]
-        self.assertEqual(checks[0], checks[1])
+        self.assertEqual(checks[0], checks[1].replace("P2B_WIDE_ROWS == 24", "P2B_WIDE_ROWS == 32").replace("vllm_exl3 rows cuda ok", "vllm_exl3 rows32 cuda ok"))
         needle = _load("decode_levers").P2B_DATAFLOW_NEEDLE
         self.assertIn(f"b'{needle}' in so", full)
         self.assertLess(full.index("widen_p2b_dataflow.py /opt/vllm-exl3"), full.index("widen_p2b_kbits.py /opt/vllm-exl3"))

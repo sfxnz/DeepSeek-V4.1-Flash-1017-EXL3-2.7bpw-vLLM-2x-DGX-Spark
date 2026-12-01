@@ -948,44 +948,23 @@ def _write_kv(self, x, positions, input_ids, pre_mix, post_mix, res_mix, residua
 # ------------------------------------------------------------------- install
 
 
-def install(env=None) -> str:
-    """Arm both sides (every process) or nothing. "off" when the env is 0."""
+def install_scheduler(env=None) -> str:
+    """Arm only the CPU scheduler prefix-cache guard (no GPU/model imports in EngineCore)."""
     import functools
     import inspect
-    import linecache
-    import sys
-    import textwrap
 
     rows = rows_from_env(env)
     if rows == 0:
         return "off"
-    from vllm.config.compilation import CUDAGraphMode
-    from vllm.models.deepseek_v4_1 import attention as attn_mod
-    from vllm.models.deepseek_v4_1.nvidia import model_state as ms_mod
     from vllm.v1.core import block_pool as bp_mod
     from vllm.v1.core import kv_cache_manager as kvm_mod
     from vllm.v1.core.sched import output as out_mod
     from vllm.v1.core.sched import scheduler as sched_mod
     from vllm.v1.request import RequestStatus
 
-    m = _model_module()
-    model_cls = m.DeepseekV4Model
-    # The image's forward, under any wrapper another patch put on it; its code object is
-    # replaced in place, so those wrappers keep calling it.
-    filename = f"{m.__file__} [dsv41 decoder_replay]"
-    orig = original_function(model_cls.forward, (m.__file__, filename), "forward")
-    if orig is None:
-        raise ValueError("DeepseekV4Model.forward from the image's model.py not found")
-    if getattr(orig, "_dsv41_replay", False):
+    sched_init = sched_mod.Scheduler.__init__
+    if getattr(sched_init, "_dsv41_replay_sched", False):
         return "already installed"
-
-    # -- everything is built first; nothing is assigned until the end.
-    src = textwrap.dedent(patch_forward_source(inspect.getsource(orig)))
-    local: dict = {}
-    exec(compile(src, filename, "exec", dont_inherit=True), m.__dict__, local)
-    code = local["forward"].__code__
-    if code.co_freevars or orig.__code__.co_freevars:
-        raise ValueError("DeepseekV4Model.forward has free variables")
 
     alloc = kvm_mod.KVCacheManager.allocate_slots
     alloc_sig = inspect.signature(alloc)
@@ -998,11 +977,7 @@ def install(env=None) -> str:
         missing = [n for n in names if n not in inspect.signature(fn).parameters]
         if missing:
             raise ValueError(f"{fn.__qualname__} lacks {missing}")
-    ms_cls = ms_mod.DeepseekV41ModelState
-    ms_init, ms_add, ms_attn = ms_cls.__init__, ms_cls.add_request, ms_cls.prepare_attn
-    if "for_capture" not in inspect.signature(ms_attn).parameters:
-        raise ValueError("DeepseekV41ModelState.prepare_attn lacks for_capture")
-    sched_init = sched_mod.Scheduler.__init__
+
     # NewRequestData carries the junction anchor to the workers as an instance attribute: the
     # executor pickles the scheduler output (shm and ZMQ), so a plain dataclass keeps it.
     nrd_cls = out_mod.NewRequestData
@@ -1061,6 +1036,52 @@ def install(env=None) -> str:
         return cache_full(self, request, blocks, num_cached_blocks, num_full_blocks, block_size,
                           kv_cache_group_id, block_mask=block_mask)
 
+    scheduler_init._dsv41_replay_sched = True
+    sched_mod.Scheduler.__init__ = scheduler_init
+    kvm_mod.KVCacheManager.allocate_slots = allocate_slots
+    bp_mod.BlockPool.cache_full_blocks = cache_full_blocks
+    nrd_cls.from_request = classmethod(from_request)
+    return f"W={rows}: scheduler SWA prefix-cache guard, junction anchors"
+
+
+def install_worker(env=None) -> str:
+    """Arm the GPU worker side (DeepseekV4Model.forward split + ModelState hooks)."""
+    import functools
+    import inspect
+    import linecache
+    import sys
+    import textwrap
+
+    rows = rows_from_env(env)
+    if rows == 0:
+        return "off"
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.models.deepseek_v4_1 import attention as attn_mod
+    from vllm.models.deepseek_v4_1.nvidia import model_state as ms_mod
+
+    m = _model_module()
+    model_cls = m.DeepseekV4Model
+    # The image's forward, under any wrapper another patch put on it; its code object is
+    # replaced in place, so those wrappers keep calling it.
+    filename = f"{m.__file__} [dsv41 decoder_replay]"
+    orig = original_function(model_cls.forward, (m.__file__, filename), "forward")
+    if orig is None:
+        raise ValueError("DeepseekV4Model.forward from the image's model.py not found")
+    if getattr(orig, "_dsv41_replay", False):
+        return "already installed"
+
+    src = textwrap.dedent(patch_forward_source(inspect.getsource(orig)))
+    local: dict = {}
+    exec(compile(src, filename, "exec", dont_inherit=True), m.__dict__, local)
+    code = local["forward"].__code__
+    if code.co_freevars or orig.__code__.co_freevars:
+        raise ValueError("DeepseekV4Model.forward has free variables")
+
+    ms_cls = ms_mod.DeepseekV41ModelState
+    ms_init, ms_add, ms_attn = ms_cls.__init__, ms_cls.add_request, ms_cls.prepare_attn
+    if "for_capture" not in inspect.signature(ms_attn).parameters:
+        raise ValueError("DeepseekV41ModelState.prepare_attn lacks for_capture")
+
     @functools.wraps(ms_init)
     def model_state_init(self, vllm_config, model, encoder_cache, device):
         ms_init(self, vllm_config, model, encoder_cache, device)
@@ -1099,18 +1120,25 @@ def install(env=None) -> str:
                                kv_cache_config)
         return attn_metadata
 
-    # -- assign (cannot fail from here on)
     m._dsv41_decoder_replay = sys.modules[__name__]
     attn_mod.DeepseekV4Attention.forward_kv = _forward_kv
     m.DeepseekV4DecoderLayer.write_kv = _write_kv
     linecache.cache[filename] = (len(src), None, src.splitlines(True), filename)
     orig.__code__ = code
     orig._dsv41_replay = True
-    sched_mod.Scheduler.__init__ = scheduler_init
-    kvm_mod.KVCacheManager.allocate_slots = allocate_slots
-    bp_mod.BlockPool.cache_full_blocks = cache_full_blocks
-    nrd_cls.from_request = classmethod(from_request)
     ms_cls.__init__ = model_state_init
     ms_cls.add_request = add_request
     ms_cls.prepare_attn = prepare_attn
+    return f"W={rows}: DeepseekV4Model.forward split at the cut"
+
+
+def install(env=None) -> str:
+    """Arm both sides (every process) or nothing. "off" when the env is 0."""
+    rows = rows_from_env(env)
+    if rows == 0:
+        return "off"
+    w = install_worker(env)
+    s = install_scheduler(env)
+    if w == "already installed" and s == "already installed":
+        return "already installed"
     return f"W={rows}: DeepseekV4Model.forward split at the cut, scheduler SWA prefix-cache guard, junction anchors"

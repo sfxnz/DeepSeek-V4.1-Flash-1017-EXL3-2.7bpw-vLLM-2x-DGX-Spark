@@ -61,7 +61,7 @@ PREBUILT_ROOT = Path("/opt/dsv41-moe-prefill-tc")
 MODULE_PREFIX = "dsv41_moe_prefill_tc_"
 
 _STATE = {"armed": True, "bypass": False, "checked": False, "verify_left": DEFAULT_VERIFY,
-          "min_rows": DEFAULT_MIN_ROWS, "reasons": set(), "lazy_temps": False, "temps_logged": False}
+          "min_rows": DEFAULT_MIN_ROWS, "bf16_out": False, "reasons": set(), "lazy_temps": False, "temps_logged": False}
 
 # build_exl3_fused_state's exl3_moe scratch allocation (vllm_exl3 d3cfd39 + widen_p2b_kbits, e15-kbits), and
 # its lazy replacement: the key is kept on the layer, the tensors come from ensure_temps().
@@ -134,6 +134,11 @@ _ext_mod = None
 def enabled(env=None) -> bool:
     env = os.environ if env is None else env
     return (env.get("DSV41_MOE_PREFILL_TC", "0") or "0") == "1"
+
+
+def bf16_out_enabled(env=None) -> bool:
+    env = os.environ if env is None else env
+    return (env.get("DSV41_MOE_PREFILL_BF16_OUT", "0") or "0") == "1"
 
 
 def min_rows(env=None) -> int:
@@ -277,7 +282,8 @@ def run(mod, x2d, ids, weights, layer, inners, expert_map, limit, map_topk_to_lo
     token_sorted = torch.div(order, topk, rounding_mode="floor").to(torch.int32)
     weight_sorted = weights.reshape(-1).to(torch.float16)[order]  # the stock path's fp16 routing weights
     slots = tokens * topk
-    out = torch.zeros(tokens, hidden, dtype=torch.float32, device=dev)
+    out_dtype = torch.bfloat16 if (_STATE["bf16_out"] and x2d.dtype == torch.bfloat16) else torch.float32
+    out = torch.zeros(tokens, hidden, dtype=out_dtype, device=dev)
     a2 = torch.empty(slots, inter, dtype=torch.float16, device=dev)
     items1 = torch.empty(4 * (-(-slots // int(mod.MT1)) + n_exp), dtype=torch.int32, device=dev)
     items2 = torch.empty(4 * (-(-slots // int(mod.MT2)) + n_exp), dtype=torch.int32, device=dev)
@@ -362,6 +368,7 @@ def install() -> str:
         return "already installed"
     _STATE["min_rows"] = min_rows()
     _STATE["verify_left"] = verify_calls()
+    _STATE["bf16_out"] = bf16_out_enabled()
     map_local = exl3.map_topk_to_local
     scratch = install_lazy_temps(exl3)
 
@@ -394,7 +401,7 @@ def install() -> str:
             return False
         print(f"dsv41: moe prefill tc self-check ok (synthetic 256 rows vs stock: max_rel {mx:.3g}, rms_rel {rms:.3g}; "
               f"K_gu/K_d {layer._exl3_k}/{layer._exl3_k_d}; min rows {_STATE['min_rows']}, "
-              f"verify {_STATE['verify_left']})", flush=True)
+              f"verify {_STATE['verify_left']}, out={'bf16' if _STATE['bf16_out'] else 'fp32'})", flush=True)
         return True
 
     def apply_exl3_fused_moe(x2d, ids, weights, layer, inners, expert_map, limit=None):

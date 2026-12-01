@@ -92,9 +92,9 @@ class TestFixOProjWoaFp8(unittest.TestCase):
         self.assertEqual(out.count("if _WOA_PREPACK:"), 1)
         self.assertEqual(f.patch(out), out)
         compile(out, "o_proj.py", "exec")
-        # Only additions: removing the stage-2 text gives the pin back.
+        # Only additions over the upgraded shape-deduped requant helper.
         back = out.replace(f.PREPACK_HELPER, "", 1).replace(f.PREPACK_NEW, f.PREPACK_OLD, 1)
-        self.assertEqual(back, pin)
+        self.assertEqual(back, f.patch_requant(pin))
 
 
 class TestWoaPrepackLogic(unittest.TestCase):

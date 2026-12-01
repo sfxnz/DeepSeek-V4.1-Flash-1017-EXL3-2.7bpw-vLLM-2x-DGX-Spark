@@ -242,6 +242,122 @@ extern "C" __global__ void __launch_bounds__(32, 1)
   gemm_body<true, true>(x, fnp, mixes, sqr, T, K);
 }
 
+// T 25..32 (short-prompt PIECEWISE CUDA graphs): rows 24..31 ride in the upper half of d2
+// (zero extra MMA instructions vs t24). Uses a 4-stage circular fsm ring (10,240 B) so
+// 32 * (1280 + 8) * 2 B xsm + fsm + bars = 92,704 B fits inside GB10's 101,376 B smem.
+#define T32_RING_STAGES 4
+extern "C" __global__ void __launch_bounds__(32, 1)
+    mhc_det_gemm_t32(const u16* __restrict__ x, const unsigned char* __restrict__ fnp, float* __restrict__ mixes,
+                     float* __restrict__ sqr, int T, int K) {
+  extern __shared__ __align__(128) unsigned char smem[];
+  const int nt = blockIdx.x, s = blockIdx.y;
+  const int cta = s * 3 + nt;
+  const int lane = threadIdx.x, g = lane >> 2, t = lane & 3;
+  const int kbps = K / (64 * MHC_SPLITS);
+  const int kspan = kbps * 64;
+  const int k0 = s * kspan;
+  const int xs = kspan + XS_PAD;
+  const int nstage = (kbps + STAGE_KB - 1) / STAGE_KB;
+  const int ring = min(T32_RING_STAGES, nstage);
+  const int stage_bytes = STAGE_KB * PK_KB_BYTES;
+  const int fn_bytes = ring * stage_bytes;
+  unsigned char* fsm = smem;
+  u16* xsm = (u16*)(smem + fn_bytes);
+  u64* bars = (u64*)(smem + fn_bytes + ((T * xs * 2 + 15) & ~15));
+  auto issue_fn = [&](int st) {
+    const int slot = st % ring;
+    const int kb_lo = st * STAGE_KB, nkb = min(STAGE_KB, kbps - kb_lo);
+    const unsigned char* src = fnp + ((size_t)MHC_SPLITS * 3 * kb_lo + (size_t)cta * nkb) * PK_KB_BYTES;
+    mbar_arrive_expect_tx(&bars[slot], (u32)(nkb * PK_KB_BYTES));
+    bulk_g2s(fsm + slot * stage_bytes, src, nkb * PK_KB_BYTES, &bars[slot]);
+  };
+  if (lane == 0) {
+    for (int slot = 0; slot < ring; ++slot) mbar_init(&bars[slot], 1);
+    fence_barrier_init();
+    for (int st = 0; st < ring; ++st) issue_fn(st);
+  }
+  pdl_wait();
+  pdl_trigger();
+  const int chunks = kspan / 8;
+  for (int r = 0; r < T; ++r)
+    for (int c = lane; c < chunks; c += 32) cp_async16(xsm + r * xs + c * 8, x + (size_t)r * K + k0 + c * 8);
+  cp_async_commit();
+  cp_async_wait_all();
+  __syncwarp();
+
+  float d[4] = {0.f, 0.f, 0.f, 0.f};
+  float d2[4] = {0.f, 0.f, 0.f, 0.f};
+  float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+  const bool r0 = g < T, r1 = (g + 8) < T, r2 = (g + 16) < T, r3 = (g + 24) < T;
+  const u16* xr0 = xsm + g * xs;
+  const u16* xr1 = xsm + (g + 8) * xs;
+  const u16* xr2 = xsm + (g + 16) * xs;
+  const u16* xr3 = xsm + (g + 24) * xs;
+  for (int st = 0; st < nstage; ++st) {
+    const int slot = st % ring;
+    const u32 parity = (u32)((st / ring) & 1);
+    mbar_wait(&bars[slot], parity);
+    const int kb_lo = st * STAGE_KB, kb_hi = min(kb_lo + STAGE_KB, kbps);
+    const unsigned char* sblk = fsm + slot * stage_bytes;
+#pragma unroll
+    for (int j = 0; j < STAGE_KB; ++j) {
+      const int kb = kb_lo + j;
+      if (kb >= kb_hi) break;
+      const unsigned char* blk = sblk + j * PK_KB_BYTES;
+      const uint4 h0 = *(const uint4*)(blk + lane * 16);
+      const uint4 h1 = *(const uint4*)(blk + 512 + lane * 16);
+      const uint2 lo = *(const uint2*)(blk + 1024 + lane * 8);
+      const u32 hw[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+#pragma unroll
+      for (int ks = 0; ks < 8; ++ks) {
+        const int k = kb * 64 + ks * 8 + t;
+        const float fa0 = r0 ? bf16f(xr0[k]) : 0.f;
+        const float fa2 = r0 ? bf16f(xr0[k + 4]) : 0.f;
+        const float fa1 = r1 ? bf16f(xr1[k]) : 0.f;
+        const float fa3 = r1 ? bf16f(xr1[k + 4]) : 0.f;
+        const float fa4 = r2 ? bf16f(xr2[k]) : 0.f;
+        const float fa6 = r2 ? bf16f(xr2[k + 4]) : 0.f;
+        const float fa5 = r3 ? bf16f(xr3[k]) : 0.f;
+        const float fa7 = r3 ? bf16f(xr3[k + 4]) : 0.f;
+        const u32 w = hw[ks];
+        const u32 nib = (ks < 4 ? lo.x : lo.y) >> (8 * (ks & 3));
+        const u32 b0 = (w << 16) | ((nib & 7u) << 13);
+        const u32 b1 = (w & 0xffff0000u) | (((nib >> 4) & 7u) << 13);
+        mma_tf32(d, __float_as_uint(fa0), __float_as_uint(fa1), __float_as_uint(fa2), __float_as_uint(fa3), b0, b1);
+        mma_tf32(d2, __float_as_uint(fa4), __float_as_uint(fa5), __float_as_uint(fa6), __float_as_uint(fa7), b0, b1);
+        if (nt == 0) {
+          acc0 = __fadd_rn(acc0, __fmaf_rn(fa0, fa0, __fmul_rn(fa2, fa2)));
+          acc1 = __fadd_rn(acc1, __fmaf_rn(fa1, fa1, __fmul_rn(fa3, fa3)));
+          acc2 = __fadd_rn(acc2, __fmaf_rn(fa4, fa4, __fmul_rn(fa6, fa6)));
+          acc3 = __fadd_rn(acc3, __fmaf_rn(fa5, fa5, __fmul_rn(fa7, fa7)));
+        }
+      }
+    }
+    __syncwarp();
+    if (lane == 0 && st + ring < nstage) issue_fn(st + ring);
+  }
+  if (r0) *(float2*)&mixes[((size_t)s * T + g) * 24 + nt * 8 + 2 * t] = make_float2(d[0], d[1]);
+  if (r1) *(float2*)&mixes[((size_t)s * T + g + 8) * 24 + nt * 8 + 2 * t] = make_float2(d[2], d[3]);
+  if (r2) *(float2*)&mixes[((size_t)s * T + g + 16) * 24 + nt * 8 + 2 * t] = make_float2(d2[0], d2[1]);
+  if (r3) *(float2*)&mixes[((size_t)s * T + g + 24) * 24 + nt * 8 + 2 * t] = make_float2(d2[2], d2[3]);
+  if (nt == 0) {
+    acc0 = __fadd_rn(acc0, __shfl_xor_sync(0xffffffffu, acc0, 2));
+    acc0 = __fadd_rn(acc0, __shfl_xor_sync(0xffffffffu, acc0, 1));
+    acc1 = __fadd_rn(acc1, __shfl_xor_sync(0xffffffffu, acc1, 2));
+    acc1 = __fadd_rn(acc1, __shfl_xor_sync(0xffffffffu, acc1, 1));
+    acc2 = __fadd_rn(acc2, __shfl_xor_sync(0xffffffffu, acc2, 2));
+    acc2 = __fadd_rn(acc2, __shfl_xor_sync(0xffffffffu, acc2, 1));
+    acc3 = __fadd_rn(acc3, __shfl_xor_sync(0xffffffffu, acc3, 2));
+    acc3 = __fadd_rn(acc3, __shfl_xor_sync(0xffffffffu, acc3, 1));
+    if (t == 0) {
+      if (r0) sqr[s * T + g] = acc0;
+      if (r1) sqr[s * T + g + 8] = acc1;
+      if (r2) sqr[s * T + g + 16] = acc2;
+      if (r3) sqr[s * T + g + 24] = acc3;
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Bitwise replica of the TileLang mhc_post kernel (vLLM kernels/mhc/tilelang_kernels.py):
 //   out[t][o][h] = bf16_rn(fma(a3,b3, fma(a2,b2, fma(a1,b1, fma(c, d, a0*b0)))))  -- the FMA

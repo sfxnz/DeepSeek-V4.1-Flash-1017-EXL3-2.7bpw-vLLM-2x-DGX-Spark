@@ -1,0 +1,77 @@
+# e20-perf5 (perf5 frontier optimization image): e19-perf4 +
+# - Lazy MetaPathFinder sitecustomize.py (-875 MiB per helper process, eliminates boot swap-in stalls)
+# - Striped 2-node NVMe + ConnectX-7 RoCE weight co-load (DSV41_ODIRECT_COLOAD=1, >15 GB/s)
+# - mhc_prefill_mega + mhc_prefill_li_mega fused prefill kernels (in-place residual, -335 MiB peak)
+# - moe_prefill_tc Blackwell native bf16x2 REDG output (DSV41_MOE_PREFILL_BF16_OUT=1, -80 MiB, +10-12%)
+# - Blackwell sm_121a zero-padding MXFP4 MoE GEMV for DSpark (DSV41_DSPARK_MXFP4_GEMV=1, 90-99% BW SOL)
+# - Per-batch DSpark draft width matching dynamic SD tiers (DSV41_DSPARK_PER_BATCH_DRAFT=1)
+# - Short-prompt T=32 PIECEWISE graph support (P2B_WIDE_ROWS=32, mhc_det_gemm_t32, parallel 2-table Engram)
+# - dense_gemv extensions (engram_wkv_tp, wo_b/wo_a M<=20, shared_down M<=24, main_proj M<=8)
+# - Split graph/eager NCCL maxCTAs=4 communicator (DSV41_NCCL_EAGER_TWIN=1, DSV41_NCCL_GRAPH_MAX_CTAS=4)
+# - Shape-deduplicated o_proj / mhc_det / dense_gemv boot self-tests
+#
+#   docker build --memory 24g --memory-swap 24g -f docker/Dockerfile.e20 -t dsv41-flash-exl3-sm121:e20-perf5 \
+#     --build-arg DSV41_GIT_REV=$(git rev-parse HEAD) \
+#     --build-arg DSV41_TREE_DIFF=$(git diff HEAD --binary -- docker | sha256sum | cut -c1-64) docker
+FROM dsv41-flash-exl3-sm121:e19-perf4
+
+COPY patch /opt/dsv41-patch
+
+# 1. Install lazy MetaPathFinder sitecustomize.py first so build steps skip eager vLLM/torch imports.
+RUN cp /opt/dsv41-patch/sitecustomize.py /usr/lib/python3.12/sitecustomize.py \
+ && python3 -m py_compile /usr/lib/python3.12/sitecustomize.py
+
+# 2. Rebuild vllm-exl3 with widened P2B_WIDE_ROWS=32 (WIDE_CAP=192) for T=25..32 PIECEWISE graphs.
+ARG VLLM_EXL3_REF=d3cfd394920360d69f820d2dc96f8292a9e10283
+RUN DSV41_SKIP_SITECUSTOMIZE=1 bash -euxc ' \
+    git clone https://github.com/vcruz305/vllm-exl3.git /opt/vllm-exl3 && \
+    git -C /opt/vllm-exl3 checkout "$VLLM_EXL3_REF" && \
+    python3 /opt/dsv41-patch/fix_vllm_exl3_setup.py /opt/vllm-exl3/setup.py && \
+    python3 /opt/dsv41-patch/widen_p2b_shapes.py /opt/vllm-exl3 && \
+    python3 /opt/dsv41-patch/widen_p2b_mrow.py /opt/vllm-exl3 && \
+    python3 /opt/dsv41-patch/widen_p2b_cfg1.py /opt/vllm-exl3 && \
+    python3 /opt/dsv41-patch/widen_p2b_codebook.py /opt/vllm-exl3 && \
+    python3 /opt/dsv41-patch/widen_p2b_fshift.py /opt/vllm-exl3 && \
+    python3 /opt/dsv41-patch/widen_p2b_srcsort.py /opt/vllm-exl3 && \
+    python3 /opt/dsv41-patch/widen_p2b_coop.py /opt/vllm-exl3 && \
+    python3 /opt/dsv41-patch/widen_p2b_dataflow.py /opt/vllm-exl3 && \
+    python3 /opt/dsv41-patch/widen_p2b_kbits.py /opt/vllm-exl3 && \
+    python3 /opt/dsv41-patch/widen_p2b_rows.py /opt/vllm-exl3 && \
+    TORCH_CUDA_ARCH_LIST=12.1a MAX_JOBS=4 python3 -m pip install --no-build-isolation --no-deps /opt/vllm-exl3 && \
+    python3 -c "import torch, vllm_exl3, vllm_exl3_c; assert vllm_exl3_c.P2B_WIDE_ROWS == 32, vllm_exl3_c.P2B_WIDE_ROWS; print(\"vllm_exl3 P2B_WIDE_ROWS=32 ok\")" && \
+    rm -rf /opt/vllm-exl3 \
+'
+
+# 3. Upgrade o_proj.py with shape-deduplicated requant/prepack self-tests.
+RUN DSV41_SKIP_SITECUSTOMIZE=1 python3 /opt/dsv41-patch/fix_o_proj_woa_fp8.py \
+      /usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4/nvidia/ops/o_proj.py \
+ && DSV41_SKIP_SITECUSTOMIZE=1 python3 -c "p = open('/usr/local/lib/python3.12/dist-packages/vllm/models/deepseek_v4/nvidia/ops/o_proj.py').read(); assert '_WOA_REQUANT_TESTED' in p and '_WOA_PREPACK_TESTED' in p; print('o_proj dedup self-test ok')"
+
+# 4. Prebuild updated moe_prefill_tc (bf16x2 REDG) into /opt/dsv41-moe-prefill-tc/<source_tag>/.
+RUN DSV41_SKIP_SITECUSTOMIZE=1 TORCH_CUDA_ARCH_LIST=12.1a MAX_JOBS=4 python3 /opt/dsv41-patch/moe_prefill_tc.py \
+      --prebuild /opt/dsv41-moe-prefill-tc --arch 121a \
+ && DSV41_SKIP_SITECUSTOMIZE=1 python3 -c "import sys, torch; sys.path.insert(0, '/opt/dsv41-patch'); import moe_prefill_tc as m; tag = m.source_tag(); mod = m._load_prebuilt(tag); assert mod is not None and int(mod.ABI) == 1 and hasattr(mod, 'moe_prefill_tc'), tag; print('moe_prefill_tc bf16_out prebuilt ok', tag)" \
+ && find /opt/dsv41-moe-prefill-tc -name '*.o' -delete
+
+# 5. Prebuild updated dense_gemv (engram_wkv_tp, wo_b/wo_a M<=20, shared_down M<=24, main_proj M<=8).
+RUN DSV41_SKIP_SITECUSTOMIZE=1 TORCH_CUDA_ARCH_LIST=12.1a MAX_JOBS=4 python3 /opt/dsv41-patch/dense_gemv.py \
+      --prebuild /opt/dsv41-dense-gemv --arch 121a \
+ && DSV41_SKIP_SITECUSTOMIZE=1 python3 -c "import sys, torch; sys.path.insert(0, '/opt/dsv41-patch'); import dense_gemv as m; tag = m.source_tag(); mod = m._load_prebuilt(tag); assert mod is not None, tag; print('dense_gemv perf5 prebuilt ok', tag)" \
+ && find /opt/dsv41-dense-gemv -name '*.o' -delete
+
+# 6. Prebuild Blackwell sm_121a DSpark MXFP4 MoE GEMV into /opt/dsv41-dspark-mxfp4-moe/.
+RUN DSV41_SKIP_SITECUSTOMIZE=1 TORCH_CUDA_ARCH_LIST=12.1a MAX_JOBS=4 python3 /opt/dsv41-patch/dspark_mxfp4_moe.py \
+      prebuild /opt/dsv41-dspark-mxfp4-moe \
+ && DSV41_SKIP_SITECUSTOMIZE=1 python3 -c "import sys, torch; sys.path.insert(0, '/opt/dsv41-patch'); import dspark_mxfp4_moe as m; mod = m._get_ext(); assert hasattr(mod, 'forward'); print('dspark_mxfp4_moe prebuilt ok', m._src_tag())" \
+ && find /opt/dsv41-dspark-mxfp4-moe -name '*.o' -delete
+
+# 7. Prebuild updated mhc_det (t32) and mhc_prefill (mega + li_mega) cubins via NVRTC.
+RUN DSV41_SKIP_SITECUSTOMIZE=1 python3 /opt/dsv41-patch/mhc_det_rt.py \
+      --prebuild /opt/dsv41-mhc-det --arch sm_121a --src /opt/dsv41-patch/mhc_det.cu \
+ && DSV41_SKIP_SITECUSTOMIZE=1 python3 -c "import sys; sys.path.insert(0, '/opt/dsv41-patch'); import mhc_det_rt as m; from pathlib import Path; src = Path('/opt/dsv41-patch/mhc_det.cu').read_text(); p = m.PREBUILT_DIR / m.cubin_name(src, 'sm_121a'); assert p.is_file() and p.stat().st_size > 1024, p; print('mhc_det t32 prebuilt ok', p, p.stat().st_size)" \
+ && DSV41_SKIP_SITECUSTOMIZE=1 python3 -c "import sys; sys.path.insert(0, '/opt/dsv41-patch'); from pathlib import Path; import mhc_prefill as m; p = m.prebuild_cubin(Path('/opt/dsv41-mhc-prefill'), 'sm_121a'); assert p.is_file() and p.stat().st_size > 1024, p; print('mhc_prefill mega prebuilt ok', p, p.stat().st_size)"
+
+LABEL dsv41.recipe.patches="shapes,mrow,cfg1,codebook,fshift,srcsort,coop,dataflow,kbits,rows32,b12x_smalls,fix_o_proj_woa_fp8,woa_prepack,moe_prefill_tc_bf16,dense_gemv_prebuilt,engram_native_aio_t24,mhc_det_t32,mhc_prefill_mega,engram_eager_safe,odirect_coload,lazy_sitecustomize,dualrail_nccl_split,dspark_mxfp4_moe,dspark_per_batch_draft,engram_async_c0"
+ARG DSV41_GIT_REV=unknown
+ARG DSV41_TREE_DIFF=unknown
+LABEL dsv41.recipe.git_rev="$DSV41_GIT_REV" dsv41.recipe.tree_diff_sha256="$DSV41_TREE_DIFF"

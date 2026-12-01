@@ -263,8 +263,9 @@ class WiringTests(unittest.TestCase):
     def test_sitecustomize_calls_install_once_at_the_end(self):
         site = (ROOT / "docker/patch/sitecustomize.py").read_text()
         self.assertEqual(site.count('__import__("decode_levers").install()'), 1)
-        self.assertTrue(
-            site.rstrip().endswith('_patch("decode_levers", lambda: __import__("decode_levers").install())')
+        self.assertIn(
+            '_on_import("vllm.v1.worker.gpu_worker", "decode_levers", lambda: __import__("decode_levers").install())',
+            site,
         )
         # Importing the module must not pull anything beyond the stdlib.
         tree = ast.parse((ROOT / "docker/patch/decode_levers.py").read_text())

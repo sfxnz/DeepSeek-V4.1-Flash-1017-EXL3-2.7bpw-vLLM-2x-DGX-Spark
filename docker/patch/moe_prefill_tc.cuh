@@ -192,6 +192,21 @@ __device__ __forceinline__ void atomic_add4(float* p, float4 v)
 #endif
 }
 
+__device__ __forceinline__ void atomic_add4_bf16(__nv_bfloat16* p, float4 v)
+{
+    __nv_bfloat162 b01 = __floats2bfloat162_rn(v.x, v.y);
+    __nv_bfloat162 b23 = __floats2bfloat162_rn(v.z, v.w);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    uint32_t u01 = *reinterpret_cast<uint32_t*>(&b01);
+    uint32_t u23 = *reinterpret_cast<uint32_t*>(&b23);
+    asm volatile("red.global.add.noftz.bf16x2 [%0], %1;" :: "l"(p), "r"(u01) : "memory");
+    asm volatile("red.global.add.noftz.bf16x2 [%0], %1;" :: "l"(p + 2), "r"(u23) : "memory");
+#else
+    atomicAdd(reinterpret_cast<__nv_bfloat162*>(p), b01);
+    atomicAdd(reinterpret_cast<__nv_bfloat162*>(p + 2), b23);
+#endif
+}
+
 template <bool BF16>
 __device__ __forceinline__ void to_half(uint2 raw, half2& x01, half2& x23)
 {
@@ -474,11 +489,11 @@ gu_kernel(const void* __restrict__ x, int hidden, int inter, Tables tb, const in
 }
 
 // ----------------------------------------------------------------------------------------------- down
-template <int KD>
+template <int KD, bool BF16_OUT = false>
 __global__ void __launch_bounds__(kThreads, 2)
 dn_kernel(int hidden, int inter, Tables tb, const int* __restrict__ token_sorted,
           const half* __restrict__ weight_sorted, const int4* __restrict__ items, int* __restrict__ ctrl,
-          const half* __restrict__ a2, float* __restrict__ out)
+          const half* __restrict__ a2, void* __restrict__ out)
 {
     constexpr int kTileB = 32 * KD;
     constexpr int kRowB = 8 * kTileB;              // 8 tiles = 128 hidden columns
@@ -599,7 +614,13 @@ dn_kernel(int hidden, int inter, Tables tb, const int* __restrict__ token_sorted
             v.y *= w;
             v.z *= w;
             v.w *= w;
-            if (r < nrows) atomic_add4(out + (size_t) s_tok[r] * hidden + col0 + 4 * lane, v);
+            if (r < nrows) {
+                if constexpr (BF16_OUT) {
+                    atomic_add4_bf16(reinterpret_cast<__nv_bfloat16*>(out) + (size_t) s_tok[r] * hidden + col0 + 4 * lane, v);
+                } else {
+                    atomic_add4(reinterpret_cast<float*>(out) + (size_t) s_tok[r] * hidden + col0 + 4 * lane, v);
+                }
+            }
         }
         __syncthreads();
     }

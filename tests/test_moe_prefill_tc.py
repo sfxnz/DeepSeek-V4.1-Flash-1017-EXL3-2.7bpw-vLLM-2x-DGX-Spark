@@ -116,7 +116,7 @@ class WiringTests(unittest.TestCase):
             self.assertLess(df.index("pip install --no-build-isolation --no-deps"), df.index("--prebuild /opt/dsv41-moe-prefill-tc"), name)
             self.assertLess(df.index("--prebuild /opt/dsv41-moe-prefill-tc"), df.index("sitecustomize.py"), name)
             label = re.search(r'LABEL dsv41\.recipe\.patches="([^"]+)"', df).group(1).split(",")
-            self.assertEqual(label[-1], "moe_prefill_tc", name)
+            self.assertTrue(any(p.startswith("moe_prefill_tc") for p in label), (name, label))
 
     def test_source_tag_covers_both_sources(self) -> None:
         tag = tc.source_tag()
@@ -159,7 +159,12 @@ class KernelSourceTests(unittest.TestCase):
         # shuffle: WARPSYNC + ENDCOLLECTIVE, ~2x the instructions; host_compile.sh checks the SASS).
         self.assertEqual(CUH.count("__any_sync(0xffffffffu, 8 * warp < nrows)"), 1)
         self.assertEqual(CUH.count("__any_sync(0xffffffffu, kRowsW2 * warp < nrows)"), 1)
-        self.assertNotIn("if (r < nrows) {", CUH)
+        # Only final epilogue atomic stores may sit inside an `if (r < nrows) { ... }` block; never shuffles.
+        for m in re.finditer(r"if \(r < nrows\) \{[^}]*(?:\{[^}]*\}[^}]*)*\}", CUH):
+            block = m.group(0)
+            self.assertNotIn("had_ff", block)
+            self.assertNotIn("__shfl", block)
+            self.assertIn("atomic_add4", block)
 
     def test_work_list_capacity(self) -> None:
         # Host capacity (moe_prefill_tc.run and the C++ check): ceil(slots / MT) + n_exp >= sum ceil(n_e / MT).

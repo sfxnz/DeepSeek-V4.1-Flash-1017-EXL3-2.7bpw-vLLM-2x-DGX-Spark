@@ -39,9 +39,9 @@ import argparse
 from pathlib import Path
 
 MARK = "// --- widen_p2b_rows"
-WIDE_ROWS = 24
+WIDE_ROWS = 32
 WIDE_CAP = 6 * WIDE_ROWS  # (row, expert) pairs at top-6
-LOG_ENGAGED = "dsv41: p2b coop dataflow wide kernel engaged (DSV41_P2B_COOP=2, m * top_k <= 144)"
+LOG_ENGAGED = f"dsv41: p2b coop dataflow wide kernel engaged (DSV41_P2B_COOP=2, m * top_k <= {WIDE_CAP})"
 # BITS of the wide dataflow instances (= the dataflow kernel's, widen_p2b_kbits).
 WIDE_BITS = (2, 3, 4, 23, 24, 32, 34, 42, 43)
 
@@ -183,7 +183,11 @@ def wide_kernel(src: str) -> str:
 
 def patch_cu(src: str) -> str:
     if MARK in src:
-        return src
+        out = src.replace("constexpr int P2B_WIDE_ROWS = 24;", f"constexpr int P2B_WIDE_ROWS = {WIDE_ROWS};")
+        out = out.replace("constexpr int P2B_WIDE_CAP = 144;", f"constexpr int P2B_WIDE_CAP = {WIDE_CAP};")
+        out = out.replace("m * top_k <= 144", f"m * top_k <= {WIDE_CAP}")
+        out = out.replace("requires 1-24 input rows", f"requires 1-{WIDE_ROWS} input rows")
+        return out
     if "// --- widen_p2b_kbits" not in src:
         raise SystemExit("widen_p2b_rows: apply widen_p2b_kbits.py first")
     out = _sub1(src, KERNEL_ANCHOR, wide_kernel(src) + KERNEL_ANCHOR, "launch_moe_batched anchor")
@@ -197,7 +201,7 @@ def patch_cu(src: str) -> str:
 
 def patch_bindings(src: str) -> str:
     if '"P2B_WIDE_ROWS"' in src:
-        return src
+        return src.replace('m.attr("P2B_WIDE_ROWS") = 24;', f'm.attr("P2B_WIDE_ROWS") = {WIDE_ROWS};')
     return _sub1(src, BIND_OLD, BIND_NEW, "bindings module")
 
 

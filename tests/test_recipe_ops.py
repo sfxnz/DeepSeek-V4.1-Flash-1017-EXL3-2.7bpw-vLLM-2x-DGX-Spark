@@ -74,9 +74,9 @@ def _load_tool(rel: str, name: str):
 HUB_MODEL = "sfxnz/DeepSeek-V4.1-Flash-1017-EXL3"
 HUB_REV = "2.7bpw-mcg-hq"
 SERVED_NAME = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-IMAGE_TAG = "dsv41-flash-exl3-sm121:e19-perf4"
-PROMOTED_BOOT = "results/2026-12-01-1017-perf4/boot.sh"  # perf4 defaults; 2026-11-30-1017-perf3/boot.sh is perf3 history
-RELEASE_KV_CACHE_MEMORY = "5368709120"  # 5.0 GiB (1.90M KV tokens, reclaimed from resource_tracker)
+IMAGE_TAG = "dsv41-flash-exl3-sm121:e20-perf5"
+PROMOTED_BOOT = "results/2026-12-01-1017-perf5/boot.sh"  # perf5 defaults; earlier results/ stay as history
+RELEASE_KV_CACHE_MEMORY = "6442450944"  # 6.0 GiB (2.28M KV tokens, 4x256K soak verified)
 HUB_DIRNAME = "models--sfxnz--DeepSeek-V4.1-Flash-1017-EXL3"
 HUB_PACK_URL = "https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3"
 DEFAULTS_BEGIN = (
@@ -153,6 +153,7 @@ def _gateway_envs() -> list[str]:
 PATCH_ENV_NOT_FORWARDED = {
     "DSV41_VL_MODEL_PATH": "g8_stream_feed install-time path override (offline tests), not a serve knob",
     "NCCL_GRAPH_MIXING_SUPPORT": "written by nccl_eager_twin only when its twin is armed; alone it is unsafe here",
+    "DSV41_SKIP_SITECUSTOMIZE": "internal escape hatch for subprocesses/tools that must bypass sitecustomize",
 }
 # Forwarded names nothing under docker/patch/ reads: vLLM, vllm_exl3 or NCCL read them.
 FORWARDED_ENGINE_ENVS = {
@@ -397,6 +398,9 @@ ENGAGED_LOG = "\n".join(
         # perf2 c4-sched: DSV41_SCHED_PREFILL_CAP=2048, DSV41_SCHED_DECODE_STEPS=1 (sitecustomize, every process)
         "dsv41: sched prefill cap armed (cap 2048 tokens per prefilling request while the scheduler holds > 1 request; "
         "1 decode-only step(s) after each step that carried prefill while a request decodes)",
+        # perf5 defaults: split NCCL graph/eager communicators + Blackwell MXFP4 DSpark MoE GEMV
+        "(Worker_TP0 pid=1) dsv41: nccl eager twin engaged (graph maxCTAs=4)",
+        "(Worker_TP0 pid=1) dsv41: dspark mxfp4 moe gemv armed (verify=1)",
     ]
 )
 # The API gateway container's startup (gateway/dsv41_gateway.py LOG_ENGAGED, then uvicorn).
@@ -661,12 +665,15 @@ class ApiGatewayTests(unittest.TestCase):
             _, args = image_and_args(res[role])
             self.assertEqual(container_env(res[role])["VLLM_ENABLE_SCALE_OUT_ENDPOINTS"], "1", role)
             self.assertEqual(args[args.index("--max-logprobs") + 1], "21", role)
-        # The gateway starts once vLLM lists its model on VLLM_PORT; the readiness wait then goes through PORT.
+        # The gateway container starts in parallel right after head launch; its readiness wait runs after vLLM is ready.
         curls = [(i, c["argv"][-1]) for i, c in enumerate(res["calls"]) if c["tool"] == "curl"]
         vllm_ready = min(i for i, url in curls if url == f"http://127.0.0.1:{env['VLLM_PORT']}/v1/models")
         gateway_polls = [i for i, url in curls if f"127.0.0.1:{env['PORT']}/" in url]
-        self.assertTrue(vllm_ready < _call_index(res, _is_gateway_run(res)) < min(gateway_polls))
-        self.assertIn(f"Ready → http://127.0.0.1:{env['PORT']}/v1", res["stdout"])
+        head_run = _call_index(res, _is_run("head"))
+        gw_run = _call_index(res, _is_gateway_run(res))
+        self.assertTrue(head_run < gw_run < min(gateway_polls))
+        self.assertTrue(vllm_ready < min(gateway_polls))
+        self.assertIn(f"Ready -> http://127.0.0.1:{env['PORT']}/v1", res["stdout"])
 
     def test_api_gateway_0_is_the_legacy_topology(self) -> None:
         """API_GATEWAY=0: vLLM on 0.0.0.0:PORT, no gateway. =1 differs from it by the gateway's items only."""
@@ -755,9 +762,9 @@ class ApiGatewayTests(unittest.TestCase):
             for role, name in (("head", res["env"]["GATEWAY_CONTAINER_NAME"]), ("head", res["env"]["CONTAINER_NAME"]),
                                ("worker", res["env"]["CONTAINER_NAME"])):
                 self.assertTrue(any(name in a for a in _docker(res, role, "rm")), (role, name))
-        # Never healthy: a minute (12 polls 5 s apart) after vLLM was ready.
+        # Never healthy: a minute (240 polls 0.25 s apart) after vLLM was ready.
         polls = [c for c in res["calls"] if c["tool"] == "curl" and c["argv"][-1] == f"http://127.0.0.1:{port}/health"]
-        self.assertEqual(len(polls), 60)
+        self.assertEqual(len(polls), 240)
 
     def test_busy_vllm_port_is_refused_before_anything_starts(self) -> None:
         _, dry_run, _ = _harness()
@@ -1000,10 +1007,10 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertIn("engram_disk=1", proc.stdout)
         self.assertIn("spec=dspark", proc.stdout)
         k = _recipe()["serve"]["env"]["NUM_SPECULATIVE_TOKENS"]
-        self.assertEqual(k, "3")  # one k, with NUM_SPECULATIVE_TOKENS_PER_BATCH=0
-        self.assertEqual(_recipe()["serve"]["env"]["NUM_SPECULATIVE_TOKENS_PER_BATCH"], "1-2:5,3-4:3")
-        self.assertIn("spec_tokens=5", proc.stdout)  # the DSpark block is the largest tier k
-        self.assertIn('"cudagraph_capture_sizes":[1,4,5,6,8,10,12,15,16,20]', proc.stdout)
+        self.assertEqual(k, "5")  # uniform k=5 default (NUM_SPECULATIVE_TOKENS_PER_BATCH=0)
+        self.assertEqual(_recipe()["serve"]["env"]["NUM_SPECULATIVE_TOKENS_PER_BATCH"], "0")
+        self.assertIn("spec_tokens=5", proc.stdout)
+        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24,32]', proc.stdout)
         self.assertIn("seqs=4", proc.stdout)
         self.assertIn("eager=0", proc.stdout)
         self.assertIn("lm_only=0", proc.stdout)
@@ -1036,16 +1043,21 @@ class RecipeOpsTests(unittest.TestCase):
 
     def test_validate_only_capture_sizes_follow_k_and_seqs(self) -> None:
         cases = {
-            ("3", "4"): "[1,3,4,6,8,9,12,16]",
-            ("3", "2"): "[1,3,4,6,8]",
-            ("5", "2"): "[1,5,6,10,12]",
-            ("2", "2"): "[1,2,3,4,6]",
-            ("3", "1"): "[1,3,4]",
+            ("3", "4"): "[1,3,4,6,8,9,12,16,32]",
+            ("3", "2"): "[1,3,4,6,8,32]",
+            ("5", "2"): "[1,5,6,10,12,32]",
+            ("2", "2"): "[1,2,3,4,6,32]",
+            ("3", "1"): "[1,3,4,32]",
         }
         for (k, seqs), sizes in cases.items():
             proc = _run_sh(NUM_SPECULATIVE_TOKENS=k, MAX_NUM_SEQS=seqs, NUM_SPECULATIVE_TOKENS_PER_BATCH="0")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn(f'"cudagraph_capture_sizes":{sizes}', proc.stdout, (k, seqs))
+        # Turning off DSV41_SHORT_PROMPT_GRAPH_SIZE removes the T=32 short-prompt graph.
+        proc = _run_sh(NUM_SPECULATIVE_TOKENS="3", MAX_NUM_SEQS="4", NUM_SPECULATIVE_TOKENS_PER_BATCH="0",
+                       DSV41_SHORT_PROMPT_GRAPH_SIZE="0")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('"cudagraph_capture_sizes":[1,3,4,6,8,9,12,16]', proc.stdout)
         explicit = '{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[1,2]}'
         proc = _run_sh(COMPILATION_CONFIG=explicit)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1135,14 +1147,14 @@ class RecipeOpsTests(unittest.TestCase):
             NUM_SPECULATIVE_TOKENS_PER_BATCH=",".join(
                 f"{lo}-{hi}:{k}" for lo, hi, k in json.loads(args[args.index("--speculative-config") + 1]).get(
                     "num_speculative_tokens_per_batch_size", [])
-            ),
+            ) or "0",
         )
         for name, value in boot.items():
             if name in allowed:
                 continue
             self.assertEqual(effective.get(name), value, name)
         levers = {k: v for k, v in _recipe()["serve"]["env"].items()
-                  if k.startswith("DSV41_") and k != "DSV41_ALLOW_CUDA_GRAPHS"}
+                  if k.startswith("DSV41_") and k not in ("DSV41_ALLOW_CUDA_GRAPHS", "DSV41_SHORT_PROMPT_GRAPH_SIZE")}
         self.assertEqual({k: boot.get(k) for k in levers}, levers)
 
     def test_force_unsafe_defaults_are_off(self) -> None:
@@ -1191,7 +1203,7 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertIn(f'SPEC="${{SPEC:-{spec}}}"', run)
         self.assertEqual(spec, "dspark")
         k = _recipe()["serve"]["env"]["NUM_SPECULATIVE_TOKENS"]
-        self.assertEqual(k, "3")
+        self.assertEqual(k, "5")
         self.assertIn(f'NUM_SPECULATIVE_TOKENS="${{NUM_SPECULATIVE_TOKENS:-{k}}}"', run)
         self.assertIn('ENFORCE_EAGER="${ENFORCE_EAGER:-0}"', run)
         self.assertIn('LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"', run)

@@ -37,7 +37,8 @@ STAGE_KB = 2
 XS_PAD = 8
 PK_KB_BYTES = 1280
 MAX_T = 16
-WIDE_T = 24  # c4-kernels: T 17..24 (mhc_det_gemm_t24) once their own self-tests pass (_S.max_t)
+WIDE_T = 32  # T 17..24 (mhc_det_gemm_t24) and T 25..32 (mhc_det_gemm_t32) once self-tests pass (_S.max_t)
+T32_RING_STAGES = 4
 NORM_H = 5120  # hidden size compiled into mhc_det_norm
 
 
@@ -54,6 +55,9 @@ def kb_per_split(k: int) -> int:
 def smem_bytes(t: int, k: int) -> int:
     kbps = kb_per_split(k)
     nstage = -(-kbps // STAGE_KB)
+    if t > 24:
+        ring = min(T32_RING_STAGES, nstage)
+        return ring * STAGE_KB * PK_KB_BYTES + _align16(t * (kbps * 64 + XS_PAD) * 2) + ring * 8
     return kbps * PK_KB_BYTES + _align16(t * (kbps * 64 + XS_PAD) * 2) + nstage * 8
 
 
@@ -103,6 +107,7 @@ class DetKernels:
         self._norm = self.mod.function("mhc_det_norm")  # the split entries resolve on first use
         self._gemm = {big: self.mod.function(f"mhc_det_gemm_t{16 if big else 8}") for big in (False, True)}
         self._gemm24 = self.mod.function("mhc_det_gemm_t24")
+        self._gemm32 = self.mod.function("mhc_det_gemm_t32")
 
     @staticmethod
     def _check(x, mixes, sqr) -> tuple[int, int]:
@@ -116,7 +121,8 @@ class DetKernels:
     def gemm_pk(self, x, fnp, mixes, sqr, pdl: bool = True) -> None:
         """Det prenorm GEMM: x [T, K] bf16, fnp = pack_fn(fn) -> mixes [16, T, 24], sqr [16, T]."""
         t, k = self._check(x, mixes, sqr)
-        (self._gemm24 if t > 16 else self._gemm[t > 8]).launch(
+        kernel = self._gemm32 if t > 24 else (self._gemm24 if t > 16 else self._gemm[t > 8])
+        kernel.launch(
             (3, SPLITS), (32,), smem_bytes(t, k),
             [(x.data_ptr(), ctypes.c_void_p), (fnp.data_ptr(), ctypes.c_void_p),
              (mixes.data_ptr(), ctypes.c_void_p), (sqr.data_ptr(), ctypes.c_void_p),
@@ -419,6 +425,9 @@ def prepare(model, label: str) -> None:
         n_fn = n_pre = 0
         mib = 0.0
         tested = []  # (layer, sub, fn, packed, broadcast) for the T 17..24 self-tests
+        seen_gemm_shapes: set[tuple] = set()
+        seen_pre_shapes: set[tuple] = set()
+        last_li = len(layers) - 1
         for li, layer in enumerate(layers):
             cases = [("attn", layer.hc_attn_fn, False), ("ffn", layer.hc_ffn_fn, False)]
             if getattr(layer, "hc_attn_fn_broadcast", None) is not None:
@@ -429,16 +438,23 @@ def prepare(model, label: str) -> None:
                 packed = _pack_one(fn)
                 mib += packed.numel() / 2**20
                 n_fn += 1
-                tested.append((layer, sub, fn, packed, broadcast))
-                err = _selftest_gemm(fn, packed)
-                first = n_pre == 0
-                for carried in ((False, True) if first and not broadcast else (not broadcast,)):
-                    err = err or _selftest_pre(layer, sub, fn, packed, broadcast, carried,
-                                               (1, 4, 16) if first else (4,))
-                    n_pre += 1
-                if err:
-                    _disarm(f"{label}: bitwise self-test failed (layer {li}: {err}); stock kernels stay")
-                    return
+                gkey = (tuple(fn.shape), broadcast)
+                do_test = (li == 0) or (li == last_li) or (gkey not in seen_gemm_shapes)
+                if do_test:
+                    tested.append((layer, sub, fn, packed, broadcast))
+                    err = _selftest_gemm(fn, packed)
+                    seen_gemm_shapes.add(gkey)
+                    first = n_pre == 0
+                    for carried in ((False, True) if first and not broadcast else (not broadcast,)):
+                        pkey = (tuple(fn.shape), broadcast, carried)
+                        if first or li == last_li or pkey not in seen_pre_shapes:
+                            err = err or _selftest_pre(layer, sub, fn, packed, broadcast, carried,
+                                                       (1, 4, 16) if first else (4,))
+                            seen_pre_shapes.add(pkey)
+                            n_pre += 1
+                    if err:
+                        _disarm(f"{label}: bitwise self-test failed (layer {li}: {err}); stock kernels stay")
+                        return
         if n_fn == 0:
             return
         err = _selftest_post(layers[0].hc_attn_fn.device)
@@ -479,19 +495,18 @@ def prepare(model, label: str) -> None:
 
 
 def _selftest_wide(tested) -> str | None:
-    """T 17..24 (mhc_det_gemm_t24) vs stock, bitwise: every fn's GEMM at T 24, the first non-broadcast
-    sublayer's whole pre at T 17 / 24 (fresh and carried pre-mix), the post at T 24. None = pass."""
+    """T 17..32 (mhc_det_gemm_t24 + mhc_det_gemm_t32) vs stock, bitwise. None = pass."""
     try:
         for layer, sub, fn, packed, broadcast in tested:
-            err = _selftest_gemm(fn, packed, (WIDE_T,))
+            err = _selftest_gemm(fn, packed, (24, WIDE_T))
             if err:
                 return err
         layer, sub, fn, packed, _ = next(c for c in tested if not c[4])
         for carried in (False, True):
-            err = _selftest_pre(layer, sub, fn, packed, False, carried, (MAX_T + 1, WIDE_T))
+            err = _selftest_pre(layer, sub, fn, packed, False, carried, (MAX_T + 1, 24, 25, WIDE_T))
             if err:
                 return err
-        return _selftest_post(fn.device, (WIDE_T,))
+        return _selftest_post(fn.device, (24, WIDE_T))
     except Exception as exc:  # noqa: BLE001
         return f"self-test raised {exc!r}"
 

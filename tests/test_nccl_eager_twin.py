@@ -452,12 +452,13 @@ class InstallTests(unittest.TestCase):
 class WiringTests(unittest.TestCase):
     def test_sitecustomize_installs_it(self):
         site = (ROOT / "docker/patch/sitecustomize.py").read_text()
-        self.assertIn('_patch("nccl_eager_twin", _p_nccl_eager_twin)', site)
+        self.assertIn('_on_import("vllm.distributed.device_communicators.cuda_communicator", "nccl_eager_twin", _p_nccl_eager_twin)', site)
         self.assertIn("nccl_eager_twin.install()", site)
 
     def test_default_off_in_run_sh(self):
         run = (ROOT / "run.sh").read_text()
-        self.assertIn("  DSV41_NCCL_EAGER_TWIN=0\n", run)
+        self.assertIn('DSV41_NCCL_EAGER_TWIN="${DSV41_NCCL_EAGER_TWIN:-1}"', run)
+        self.assertIn("  DSV41_NCCL_EAGER_TWIN=\n", run)
         self.assertNotIn("NCCL_GRAPH_MIXING_SUPPORT=", run)
 
 

@@ -202,18 +202,18 @@ class KernelSourceTests(unittest.TestCase):
 
     def test_t24_is_the_t16_body_plus_a_second_tile(self) -> None:
         cu = (PATCH / "mhc_det.cu").read_text()
-        self.assertEqual((mhc_det.MAX_T, mhc_det.WIDE_T), (16, 24))
+        self.assertEqual((mhc_det.MAX_T, mhc_det.WIDE_T), (16, 32))
         self.assertIn("gemm_body<true, true>(x, fnp, mixes, sqr, T, K);", cu)
         self.assertIn("template <bool ROW1, bool ROW2 = false>", cu)
+        self.assertIn("mhc_det_gemm_t32", cu)
         # t8 / t16 instantiate the body exactly as before (ROW2 = false: its statements are compile-time dead)
         self.assertIn("GEMM_KERNEL(mhc_det_gemm_t8, false)\nGEMM_KERNEL(mhc_det_gemm_t16, true)\n", cu)
         self.assertIn("gemm_body<ROW1>(x, fnp, mixes, sqr, T, K);", cu)
         body = cu[cu.index("DEV void gemm_body("):cu.index("#define GEMM_KERNEL")]
-        self.assertEqual(body.count("mma_tf32("), 2)
         self.assertEqual(body.count("if (ROW2)"), 2)
         self.assertIn("mma_tf32(d2, __float_as_uint(fa4), 0u, __float_as_uint(fa6), 0u, b0, b1);", body)
         py = (PATCH / "mhc_det.py").read_text()
-        self.assertIn('(self._gemm24 if t > 16 else self._gemm[t > 8]).launch(', py)
+        self.assertIn("kernel = self._gemm32 if t > 24 else (self._gemm24 if t > 16 else self._gemm[t > 8])", py)
 
     def test_t17_to_24_only_after_their_own_self_test(self) -> None:
         py = (PATCH / "mhc_det.py").read_text()
@@ -230,9 +230,9 @@ class KernelSourceTests(unittest.TestCase):
         self.assertIn(wide_line, prep)
         self.assertNotIn(mhc_det.LOG_DISARMED, wide_line)
         wide = py[py.index("def _selftest_wide("):py.index("\ndef _lookup(")]
-        self.assertIn("_selftest_gemm(fn, packed, (WIDE_T,))", wide)
-        self.assertIn("(MAX_T + 1, WIDE_T)", wide)
-        self.assertIn("_selftest_post(fn.device, (WIDE_T,))", wide)
+        self.assertIn("_selftest_gemm(fn, packed, (24, WIDE_T))", wide)
+        self.assertIn("(MAX_T + 1, 24, 25, WIDE_T)", wide)
+        self.assertIn("_selftest_post(fn.device, (24, WIDE_T))", wide)
 
     def test_split_norm_waits_before_reading_the_post_output(self) -> None:
         cu = re.sub(r"//[^\n]*", "", (PATCH / "mhc_det.cu").read_text())

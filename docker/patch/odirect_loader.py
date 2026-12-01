@@ -21,15 +21,20 @@ import concurrent.futures
 import ctypes
 import errno
 import functools
+import gc
+import hashlib
 import json
 import mmap
 import os
 import struct
 import threading
+import time
 from pathlib import Path
 
 ENV_FLAG = "DSV41_ODIRECT_LOAD"
+ENV_COLOAD = "DSV41_ODIRECT_COLOAD"
 LOG_ENGAGED = "dsv41: odirect weight loader armed"
+LOG_COLOAD = "dsv41: odirect 2-node RoCE co-load"
 LOG_DISARMED = "dsv41: odirect weight loader DISABLED"
 
 ALIGN = 4096
@@ -47,14 +52,32 @@ def enabled(env=None) -> bool:
     return (env.get(ENV_FLAG, "0") or "0") == "1"
 
 
+def coload_enabled(env=None) -> bool:
+    env = os.environ if env is None else env
+    return (env.get(ENV_COLOAD, "0") or "0") == "1"
+
+
 def _get_libc():
     global _LIBC
     if _LIBC is None:
         libc = ctypes.CDLL(None, use_errno=True)
         libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_longlong]
         libc.pread.restype = ctypes.c_ssize_t
+        if hasattr(libc, "malloc_trim"):
+            libc.malloc_trim.argtypes = [ctypes.c_size_t]
+            libc.malloc_trim.restype = ctypes.c_int
         _LIBC = libc
     return _LIBC
+
+
+def _trim_heap() -> None:
+    gc.collect()
+    libc = _get_libc()
+    if hasattr(libc, "malloc_trim"):
+        try:
+            libc.malloc_trim(0)
+        except Exception:
+            pass
 
 
 def _dtype_map() -> dict[str, object]:
@@ -302,18 +325,21 @@ def iter_shard_odirect(
                 is_big_cur = _is_big(w_start, w_end)
                 buf = cur_big if is_big_cur else bufs[slot]
                 try:
-                    for name, dt_str, shape, start, end in c_ents:
-                        torch_dt = dtype_map[dt_str]
-                        nbytes = end - start
-                        if nbytes == 0:
-                            t = torch.empty(shape, dtype=torch_dt)
-                        else:
-                            off = (data_base + start) - w_start
-                            t = torch.frombuffer(buf, dtype=torch.uint8, count=nbytes, offset=off).view(torch_dt).reshape(shape)
-                            if not name.startswith(STREAMED_PREFIXES):
-                                t = t.clone()
-                        yield name, t
-                        del t
+                    if isinstance(buf, torch.Tensor):
+                        yield from _yield_chunk_from_u8(buf, data_base, w_start, c_ents, dtype_map)
+                    else:
+                        for name, dt_str, shape, start, end in c_ents:
+                            torch_dt = dtype_map[dt_str]
+                            nbytes = end - start
+                            if nbytes == 0:
+                                t = torch.empty(shape, dtype=torch_dt)
+                            else:
+                                off = (data_base + start) - w_start
+                                t = torch.frombuffer(buf, dtype=torch.uint8, count=nbytes, offset=off).view(torch_dt).reshape(shape)
+                                if not name.startswith(STREAMED_PREFIXES):
+                                    t = t.clone()
+                            yield name, t
+                            del t
                 finally:
                     if is_big_cur and cur_big is not None:
                         try:
@@ -350,6 +376,319 @@ def _fallback_safe_open(st_file: str, *, engram_disk: bool, should_skip, local_e
             if engram_disk and name.endswith(ENGRAM_SUFFIXES):
                 continue
             yield name, f.get_tensor(name)
+
+
+def _plan_coload_shard(
+    st_file: str,
+    *,
+    engram_disk: bool,
+    should_skip,
+    local_expert_ids,
+    dtype_map: dict[str, object],
+    win_size: int = WIN_SIZE,
+):
+    """Return shard metadata dict if eligible for 2-node RoCE co-load, else None."""
+    data_base, _has_engram, entries = parse_safetensors_header(st_file)
+    filtered = []
+    for ent in entries:
+        name, dt_str = ent[0], ent[1]
+        if should_skip(name, local_expert_ids):
+            continue
+        if engram_disk and name.endswith(ENGRAM_SUFFIXES):
+            continue
+        if dt_str not in dtype_map:
+            return None
+        filtered.append(ent)
+    if not filtered:
+        return None
+    file_size = os.path.getsize(st_file)
+    chunks = _plan_chunks(data_base, filtered, file_size, win_size=win_size)
+    if not chunks:
+        return None
+    if any((w_end - w_start) > win_size for w_start, w_end, _ in chunks):
+        return None
+    return {
+        "path": st_file,
+        "basename": os.path.basename(st_file),
+        "data_base": data_base,
+        "file_size": file_size,
+        "chunks": chunks,
+    }
+
+
+def _coload_agree(tp_group, eligible_metas: list[dict], o_direct_ok: bool) -> bool:
+    """Confirm both TP ranks see the exact same eligible shard plan and O_DIRECT works."""
+    import torch
+    import torch.distributed as dist
+
+    cpu_group = getattr(tp_group, "cpu_group", None)
+    if cpu_group is None:
+        return False
+    h = hashlib.sha256()
+    for m in eligible_metas:
+        h.update(f"{m['basename']}:{m['file_size']}:{len(m['chunks'])};".encode())
+    sig = int.from_bytes(h.digest()[:8], "little", signed=False) & ((1 << 62) - 1)
+    rank = int(tp_group.rank_in_group)
+    local_state = torch.tensor([1 if o_direct_ok else 0, sig], dtype=torch.int64)
+    gathered = [torch.zeros_like(local_state) for _ in range(2)]
+    dist.all_gather(gathered, local_state, group=cpu_group)
+    if int(gathered[0][0]) != 1 or int(gathered[1][0]) != 1:
+        return False
+    return int(gathered[0][1]) == int(gathered[1][1])
+
+
+def _yield_chunk_from_u8(
+    u8_buf,
+    data_base: int,
+    w_start: int,
+    c_ents: list[tuple[str, str, list[int], int, int]],
+    dtype_map: dict[str, object],
+):
+    """Yield tensor views directly from a uint8 CPU pinned or CUDA buffer (zero intermediate copy)."""
+    import torch
+
+    is_cuda = u8_buf.is_cuda
+    for name, dt_str, shape, start, end in c_ents:
+        torch_dt = dtype_map[dt_str]
+        nbytes = end - start
+        if nbytes == 0:
+            t = torch.empty(shape, dtype=torch_dt)
+        else:
+            off = (data_base + start) - w_start
+            raw = u8_buf[off : off + nbytes]
+            if off % torch_dt.itemsize != 0:
+                raw = raw.clone()
+            t = raw.view(torch_dt).reshape(shape)
+            if not name.startswith(STREAMED_PREFIXES):
+                t = t.cpu().clone() if is_cuda else t.clone()
+        yield name, t
+        del t
+
+
+def _yield_chunk_from_buf(
+    buf_obj,
+    data_base: int,
+    w_start: int,
+    c_ents: list[tuple[str, str, list[int], int, int]],
+    dtype_map: dict[str, object],
+):
+    import torch
+
+    if isinstance(buf_obj, torch.Tensor):
+        yield from _yield_chunk_from_u8(buf_obj, data_base, w_start, c_ents, dtype_map)
+        return
+    for name, dt_str, shape, start, end in c_ents:
+        torch_dt = dtype_map[dt_str]
+        nbytes = end - start
+        if nbytes == 0:
+            t = torch.empty(shape, dtype=torch_dt)
+        else:
+            off = (data_base + start) - w_start
+            t = torch.frombuffer(buf_obj, dtype=torch.uint8, count=nbytes, offset=off).view(torch_dt).reshape(shape)
+            if not name.startswith(STREAMED_PREFIXES):
+                t = t.clone()
+        yield name, t
+        del t
+
+
+def _iter_pair_coload(
+    meta_a: dict,
+    meta_b: dict,
+    rank: int,
+    pynccl,
+    comm_stream,
+    bufs: list,
+    buf_addrs: list[int],
+    gpu_tx,
+    gpu_rx,
+    pool: concurrent.futures.ThreadPoolExecutor,
+    dtype_map: dict[str, object],
+):
+    """Rank 0 reads meta_a while Rank 1 reads meta_b via O_DIRECT; exchange over RoCE, yield direct CUDA D2D."""
+    import torch
+
+    peer = 1 - rank
+    my_meta = meta_a if rank == 0 else meta_b
+    peer_meta = meta_b if rank == 0 else meta_a
+    my_chunks = my_meta["chunks"]
+    peer_chunks = peer_meta["chunks"]
+    my_fsize = my_meta["file_size"]
+    peer_fsize = peer_meta["file_size"]
+    my_base = my_meta["data_base"]
+    peer_base = peer_meta["data_base"]
+    n_steps = max(len(my_chunks), len(peer_chunks))
+    o_direct = getattr(os, "O_DIRECT", 0)
+    fd = os.open(my_meta["path"], os.O_RDONLY | o_direct)
+    try:
+        def _read_chunk(slot: int, w_start: int, w_end: int) -> int:
+            return _pread_all(fd, buf_addrs[slot], w_end - w_start, w_start, my_fsize)
+
+        next_fut = None
+        if my_chunks:
+            w0_s, w0_e, _ = my_chunks[0]
+            next_fut = pool.submit(_read_chunk, 0, w0_s, w0_e)
+
+        default_stream = torch.cuda.current_stream(gpu_tx.device)
+        rx_ready_evt = torch.cuda.Event()
+        rx_consumed_evt = torch.cuda.Event()
+        tx_done_evts = [torch.cuda.Event(), torch.cuda.Event()]
+        local_done_evts = [torch.cuda.Event(), torch.cuda.Event()]
+        slot_busy = [False, False]
+        rx_used = False
+        is_pinned = isinstance(bufs[0], torch.Tensor)
+        try:
+            for idx in range(n_steps):
+                slot = idx & 1
+                next_slot = (idx + 1) & 1
+                has_my = idx < len(my_chunks)
+                has_peer = idx < len(peer_chunks)
+
+                if has_my:
+                    assert next_fut is not None
+                    next_fut.result()
+                    next_fut = None
+                    my_ws, my_we, my_ents = my_chunks[idx]
+                    my_len = min(my_we, my_fsize) - my_ws
+                else:
+                    my_ws = my_we = my_len = 0
+                    my_ents = ()
+
+                if has_peer:
+                    peer_ws, peer_we, peer_ents = peer_chunks[idx]
+                    peer_len = min(peer_we, peer_fsize) - peer_ws
+                else:
+                    peer_ws = peer_we = peer_len = 0
+                    peer_ents = ()
+
+                # 1) Async H2D (pinned DMA) + bidirectional RoCE on comm_stream.
+                if has_my or has_peer:
+                    if has_my:
+                        with torch.cuda.stream(comm_stream):
+                            if is_pinned:
+                                gpu_tx[:my_len].copy_(bufs[slot][:my_len], non_blocking=True)
+                            else:
+                                my_u8 = torch.frombuffer(bufs[slot], dtype=torch.uint8, count=my_len)
+                                gpu_tx[:my_len].copy_(my_u8, non_blocking=False)
+                                del my_u8
+                    if has_peer and rx_used:
+                        comm_stream.wait_event(rx_consumed_evt)
+                    pynccl.group_start()
+                    if has_my:
+                        pynccl.send(gpu_tx[:my_len], dst=peer, stream=comm_stream)
+                    if has_peer:
+                        pynccl.recv(gpu_rx[:peer_len], src=peer, stream=comm_stream)
+                    pynccl.group_end()
+                    if has_my:
+                        tx_done_evts[slot].record(comm_stream)
+                    if has_peer:
+                        rx_ready_evt.record(comm_stream)
+
+                # 2) Kick off next O_DIRECT read into next_slot once its prior consumers finish.
+                if idx + 1 < len(my_chunks):
+                    if slot_busy[next_slot]:
+                        tx_done_evts[next_slot].synchronize()
+                        local_done_evts[next_slot].synchronize()
+                        slot_busy[next_slot] = False
+                    n_ws, n_we, _ = my_chunks[idx + 1]
+                    next_fut = pool.submit(_read_chunk, next_slot, n_ws, n_we)
+
+                # 3) Consume local chunk on default_stream while RoCE runs on comm_stream.
+                if has_my:
+                    yield from _yield_chunk_from_buf(bufs[slot], my_base, my_ws, my_ents, dtype_map)
+                    local_done_evts[slot].record(default_stream)
+                    slot_busy[slot] = True
+
+                # 4) Consume peer chunk directly from gpu_rx (GPU D2D, zero D2H round-trip).
+                if has_peer:
+                    default_stream.wait_event(rx_ready_evt)
+                    yield from _yield_chunk_from_u8(gpu_rx, peer_base, peer_ws, peer_ents, dtype_map)
+                    rx_consumed_evt.record(default_stream)
+                    rx_used = True
+
+            default_stream.synchronize()
+            comm_stream.synchronize()
+        finally:
+            if next_fut is not None:
+                try:
+                    next_fut.result()
+                except Exception:
+                    pass
+    finally:
+        os.close(fd)
+
+
+def _try_setup_coload(
+    sorted_files: list[str],
+    *,
+    engram_disk: bool,
+    should_skip,
+    local_expert_ids,
+    dtype_map: dict[str, object],
+):
+    """Return (tp_group, pynccl, pairs, local_files) or None if co-load cannot engage."""
+    if not coload_enabled() or local_expert_ids is not None or len(sorted_files) < 2:
+        return None
+    o_direct = getattr(os, "O_DIRECT", 0)
+    if not o_direct:
+        return None
+    try:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        tp_group = get_tp_group()
+        if int(getattr(tp_group, "world_size", 1)) != 2:
+            return None
+        dev_comm = getattr(tp_group, "device_communicator", None)
+        pynccl = getattr(dev_comm, "pynccl_comm", None) if dev_comm is not None else None
+        if pynccl is None or getattr(pynccl, "disabled", True):
+            return None
+    except Exception:
+        return None
+
+    eligible: list[dict] = []
+    local_files: list[str] = []
+    for st_file in sorted_files:
+        meta = _plan_coload_shard(
+            st_file,
+            engram_disk=engram_disk,
+            should_skip=should_skip,
+            local_expert_ids=local_expert_ids,
+            dtype_map=dtype_map,
+        )
+        if meta is None:
+            local_files.append(st_file)
+        else:
+            eligible.append(meta)
+
+    if len(eligible) < 2:
+        return None
+
+    # Pair similar-sized shards so neither rank sits idle on a mismatched shard pair.
+    eligible.sort(key=lambda m: (-m["file_size"], m["basename"]))
+    if len(eligible) & 1:
+        local_files.append(eligible.pop()["path"])
+
+    # Probe O_DIRECT on the first eligible shard before starting NCCL P2P.
+    o_direct_ok = False
+    try:
+        probe_fd = os.open(eligible[0]["path"], os.O_RDONLY | o_direct)
+        try:
+            probe_buf = mmap.mmap(-1, ALIGN)
+            try:
+                probe_addr = ctypes.addressof(ctypes.c_char.from_buffer(probe_buf))
+                _pread_all(probe_fd, probe_addr, ALIGN, 0, eligible[0]["file_size"])
+                o_direct_ok = True
+            finally:
+                probe_buf.close()
+        finally:
+            os.close(probe_fd)
+    except OSError:
+        o_direct_ok = False
+
+    if not _coload_agree(tp_group, eligible, o_direct_ok):
+        return None
+
+    pairs = [(eligible[i], eligible[i + 1]) for i in range(0, len(eligible), 2)]
+    return tp_group, pynccl, pairs, local_files
 
 
 def install() -> str:
@@ -409,14 +748,90 @@ def install() -> str:
         sorted_files = sorted(hf_weights_files, key=wu_mod._natural_sort_key)
         engram_disk = os.environ.get("DSV41_ENGRAM_DISK", "0") == "1"
         dtype_map = _dtype_map()
-        bufs = [mmap.mmap(-1, WIN_SIZE), mmap.mmap(-1, WIN_SIZE)]
-        buf_addrs = [ctypes.addressof(ctypes.c_char.from_buffer(b)) for b in bufs]
+        # Prefer 4K-aligned CUDA pinned buffers for 2.3x faster H2D DMA (50.3 vs 21.5 GB/s).
+        bufs: list = []
+        buf_addrs: list[int] = []
+        used_pinned = False
+        try:
+            import torch as _t_pin
+
+            if _t_pin.cuda.is_available():
+                cand = [
+                    _t_pin.empty(WIN_SIZE, dtype=_t_pin.uint8, pin_memory=True),
+                    _t_pin.empty(WIN_SIZE, dtype=_t_pin.uint8, pin_memory=True),
+                ]
+                if all(c.data_ptr() % ALIGN == 0 for c in cand):
+                    bufs = cand
+                    buf_addrs = [int(c.data_ptr()) for c in cand]
+                    used_pinned = True
+                else:
+                    del cand
+        except Exception:
+            bufs = []
+            buf_addrs = []
+        if not bufs:
+            bufs = [mmap.mmap(-1, WIN_SIZE), mmap.mmap(-1, WIN_SIZE)]
+            buf_addrs = [ctypes.addressof(ctypes.c_char.from_buffer(b)) for b in bufs]
         odirect_shards = 0
+        coload_shards = 0
         fallback_shards = 0
+        t_load_start = time.perf_counter()
+        coload_plan = _try_setup_coload(
+            sorted_files,
+            engram_disk=engram_disk,
+            should_skip=wu_mod.should_skip_weight,
+            local_expert_ids=local_expert_ids,
+            dtype_map=dtype_map,
+        )
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                if coload_plan is not None:
+                    import torch
+
+                    tp_group, pynccl, pairs, local_files = coload_plan
+                    rank = int(tp_group.rank_in_group)
+                    dev = pynccl.device
+                    gpu_tx = torch.empty(WIN_SIZE, dtype=torch.uint8, device=dev)
+                    gpu_rx = torch.empty(WIN_SIZE, dtype=torch.uint8, device=dev)
+                    comm_stream = torch.cuda.Stream(device=dev)
+                    t_co0 = time.perf_counter()
+                    co_bytes = sum(a["file_size"] + b["file_size"] for a, b in pairs)
+                    try:
+                        for meta_a, meta_b in tqdm(
+                            pairs,
+                            desc="Loading safetensors pairs (2-node O_DIRECT+RoCE co-load)",
+                            disable=not wu_mod.enable_tqdm(use_tqdm_on_load),
+                            bar_format=wu_mod._BAR_FORMAT,
+                        ):
+                            yield from _iter_pair_coload(
+                                meta_a,
+                                meta_b,
+                                rank,
+                                pynccl,
+                                comm_stream,
+                                bufs,
+                                buf_addrs,
+                                gpu_tx,
+                                gpu_rx,
+                                pool,
+                                dtype_map,
+                            )
+                            coload_shards += 2
+                    finally:
+                        del gpu_tx, gpu_rx, comm_stream
+                        torch.cuda.empty_cache()
+                    dt_co = max(time.perf_counter() - t_co0, 1e-6)
+                    print(
+                        f"{LOG_COLOAD} done ({len(pairs)} pairs = {coload_shards} shards, "
+                        f"{co_bytes / 1e9:.2f} GB in {dt_co:.2f}s = {co_bytes / dt_co / 1e9:.2f} GB/s)",
+                        flush=True,
+                    )
+                    rem_files = local_files
+                else:
+                    rem_files = sorted_files
+
                 for st_file in tqdm(
-                    sorted_files,
+                    rem_files,
                     desc="Loading safetensors checkpoint shards (O_DIRECT)",
                     disable=not wu_mod.enable_tqdm(use_tqdm_on_load),
                     bar_format=wu_mod._BAR_FORMAT,
@@ -442,13 +857,24 @@ def install() -> str:
                             local_expert_ids=local_expert_ids,
                         )
         finally:
-            for b in bufs:
+            if not used_pinned:
+                for b in bufs:
+                    try:
+                        b.close()
+                    except BufferError:
+                        pass
+            bufs.clear()
+            if used_pinned:
                 try:
-                    b.close()
-                except BufferError:
+                    import torch as _t_ec
+
+                    _t_ec.cuda.empty_cache()
+                except Exception:
                     pass
+            _trim_heap()
         print(
-            f"dsv41: odirect load done ({odirect_shards} O_DIRECT shards, {fallback_shards} safe_open fallback)",
+            f"dsv41: odirect load done ({coload_shards} co-load, {odirect_shards} local O_DIRECT, "
+            f"{fallback_shards} safe_open fallback; {time.perf_counter() - t_load_start:.2f}s)",
             flush=True,
         )
 

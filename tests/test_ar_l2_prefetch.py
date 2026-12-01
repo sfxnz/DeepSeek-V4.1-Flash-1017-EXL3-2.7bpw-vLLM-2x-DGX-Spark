@@ -336,7 +336,7 @@ class KernelSourceTests(unittest.TestCase):
 class WiringTests(unittest.TestCase):
     def test_sitecustomize_and_run_sh(self):
         site = (ROOT / "docker/patch/sitecustomize.py").read_text()
-        self.assertIn('_patch("ar_l2_prefetch", _p_ar_l2_prefetch)', site)
+        self.assertIn('_on_import("vllm.v1.worker.gpu_worker", "ar_l2_prefetch", _p_ar_l2_prefetch)', site)
         run = (ROOT / "run.sh").read_text()
         self.assertIn("  DSV41_AR_L2_PREFETCH=0\n", run)
         self.assertIn("  DSV41_AR_L2_PREFETCH_MIB=\n", run)

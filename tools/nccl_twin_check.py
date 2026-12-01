@@ -75,8 +75,8 @@ ARMS = {
 }
 DEFAULT_ARMS = ("keep", "twin")
 BASE_ENV = {  # serve NCCL env (run.sh docker args + recipe KEEP set)
-    "NCCL_IB_HCA": "rocep1s0f1",
-    "NCCL_CROSS_NIC": "1",
+    "NCCL_IB_HCA": "rocep1s0f1,roceP2p1s0f1",
+    "NCCL_CROSS_NIC": "0",
     "NCCL_NET": "IB",
     "NCCL_IB_DISABLE": "0",
     "NCCL_NVLS_ENABLE": "0",

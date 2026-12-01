@@ -509,13 +509,15 @@ static const Entry kTable[] = {
     DSV41_GEMV_BOTH_INPUTS(2, 2, 512, COMPACT32, 4),   // K 6144 / 15360, M <= 4
     DSV41_GEMV_BOTH_INPUTS(2, 2, 512, COMPACT32, 8),   // K 6144, M <= 8
     DSV41_GEMV_BOTH_INPUTS(3, 2, 512, TILE, 8),        // lm_head (per-row scales)
-    // C4 decode + short-prompt M <= 16 / M <= 20 configs (MB=2/3 multi-n8 reuse of same weight stream):
+    // C4 decode + short-prompt M <= 16 / 20 / 24 configs (MB=2/3 multi-n8 reuse of same weight stream):
     DSV41_GEMV_BOTH_INPUTS(1, 2, 512, COMPACT32, 16),  // K 5120, M <= 16 (98.75 KiB smem, same KC=512 wscale)
     DSV41_GEMV_BOTH_INPUTS(2, 2, 512, COMPACT32, 16),  // K 4096, M <= 16 (98.5 KiB smem)
+    DSV41_GEMV_BOTH_INPUTS(1, 2, 512, COMPACT32, 20),  // K 4096, M <= 20 (98.3 KiB smem)
     DSV41_GEMV_BOTH_INPUTS(2, 2, 640, COMPACT32, 16),  // K 1280, M <= 16
     DSV41_GEMV_BOTH_INPUTS(2, 2, 640, COMPACT32, 20),  // K 1280, M <= 20
     DSV41_GEMV_BOTH_INPUTS(4, 2, 384, COMPACT32, 16),  // K 1152, M <= 16
     DSV41_GEMV_BOTH_INPUTS(4, 2, 384, COMPACT32, 20),  // K 1152, M <= 20
+    DSV41_GEMV_BOTH_INPUTS(4, 2, 384, COMPACT32, 24),  // K 1152, M <= 24 (C4 k=5)
 };
 #undef DSV41_GEMV_BOTH_INPUTS
 
