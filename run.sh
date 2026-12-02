@@ -5,7 +5,7 @@ set -euo pipefail
 # BEGIN generated from recipe.yaml — edit recipe.yaml and run kit/render.py
 MODEL="${MODEL:-sfxnz/DeepSeek-V4.1-Flash-1017-EXL3}"
 SERVED_NAME="${SERVED_NAME:-deepseek-ai/DeepSeek-V4.1-Flash-1017}"
-IMAGE="${IMAGE:-dsv41-flash-exl3-sm121:e20-perf5}"
+IMAGE="${IMAGE:-dsv41-flash-exl3-sm121:e21-perf6}"
 CONTAINER_NAME="${CONTAINER_NAME:-dsv41-flash-exl3}"
 PORT="${PORT:-8000}"
 API_GATEWAY="${API_GATEWAY:-1}"
@@ -39,7 +39,7 @@ QUANTIZATION="${QUANTIZATION:-exl3}"
 DSV41_ENGRAM_DISK="${DSV41_ENGRAM_DISK:-1}"
 LANGUAGE_MODEL_ONLY="${LANGUAGE_MODEL_ONLY:-0}"
 MM_ENCODER_TP_MODE="${MM_ENCODER_TP_MODE:-data}"
-MM_PROCESSOR_CACHE_GB="${MM_PROCESSOR_CACHE_GB:-1}"
+MM_PROCESSOR_CACHE_GB="${MM_PROCESSOR_CACHE_GB:-0.25}"
 DSV41_IMAGE_16BIT_GRAY="${DSV41_IMAGE_16BIT_GRAY:-1}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-8192}"
 FORCE_UNSAFE_CTX="${FORCE_UNSAFE_CTX:-0}"
@@ -87,6 +87,7 @@ DSV41_CANDIDATE_MASK_BOUNDED="${DSV41_CANDIDATE_MASK_BOUNDED:-1}"
 DSV41_INDEXER_WP_GEMV="${DSV41_INDEXER_WP_GEMV:-1}"
 DSV41_MOE_PREFILL_TC="${DSV41_MOE_PREFILL_TC:-1}"
 DSV41_MOE_PREFILL_BF16_OUT="${DSV41_MOE_PREFILL_BF16_OUT:-1}"
+DSV41_MOE_PREFILL_FP8="${DSV41_MOE_PREFILL_FP8:-1}"
 DSV41_MHC_PREFILL_FUSED="${DSV41_MHC_PREFILL_FUSED:-1}"
 DSV41_SHORT_PROMPT_GRAPH_SIZE="${DSV41_SHORT_PROMPT_GRAPH_SIZE:-32}"
 DSV41_DECODER_REPLAY_ROWS="${DSV41_DECODER_REPLAY_ROWS:-2670}"
@@ -114,6 +115,9 @@ DSV41_FAT_SCRATCH_SHARED="${DSV41_FAT_SCRATCH_SHARED:-1}"
 DSV41_MODEL_LOOP_RELEASE="${DSV41_MODEL_LOOP_RELEASE:-1}"
 DSV41_ATTN_OUT_DEFER="${DSV41_ATTN_OUT_DEFER:-1}"
 DSV41_ENGRAM_POST_INPLACE="${DSV41_ENGRAM_POST_INPLACE:-1}"
+DSV41_ENGRAM_TOKMAP_CACHE="${DSV41_ENGRAM_TOKMAP_CACHE:-1}"
+DSV41_APISERVER_PREWARM="${DSV41_APISERVER_PREWARM:-1}"
+DSV41_POST_LOAD_TRIM="${DSV41_POST_LOAD_TRIM:-1}"
 VLLM_SPARSE_INDEXER_MAX_LOGITS_MB="${VLLM_SPARSE_INDEXER_MAX_LOGITS_MB:-256}"
 VLLM_MAX_STOP_STRINGS="${VLLM_MAX_STOP_STRINGS:-16}"
 # END generated
@@ -187,6 +191,7 @@ FORWARD_ENVS=(
   DSV41_MOE_PREFILL_TC_MIN_ROWS=
   DSV41_MOE_PREFILL_TC_VERIFY=
   DSV41_MOE_PREFILL_BF16_OUT=
+  DSV41_MOE_PREFILL_FP8=
   DSV41_MHC_PREFILL_FUSED=
   DSV41_CANDIDATE_MASK_BOUNDED=
   DSV41_CANDIDATE_MASK_VERIFY=
@@ -222,6 +227,7 @@ FORWARD_ENVS=(
   DSV41_DSPARK_CONF_GATE=0
   DSV41_DSPARK_ADAPTIVE=
   DSV41_DSPARK_TAU=
+  DSV41_DSPARK_TAU_MATRIX=
   DSV41_DSPARK_VERIFY_MAX=
   DSV41_DSPARK_MXFP4_GEMV=
   DSV41_DSPARK_MXFP4_GEMV_VERIFY=1
@@ -276,6 +282,9 @@ FORWARD_ENVS=(
   DSV41_JIT_CACHE_DIR=/cache/jit/dsv41
   DSV41_ODIRECT_LOAD=1
   DSV41_ODIRECT_COLOAD=
+  DSV41_ENGRAM_TOKMAP_CACHE=
+  DSV41_APISERVER_PREWARM=
+  DSV41_POST_LOAD_TRIM=
 )
 for fwd in "${FORWARD_ENVS[@]}"; do
   fwd_name="${fwd%%=*}"
@@ -517,7 +526,11 @@ ensure_image() {
   log "Ensuring image $IMAGE"
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     if [[ "${AUTO_BUILD_IMAGE:-1}" == "1" && "${ROLE:-}" != "worker" && -f "$SCRIPT_DIR/docker/Dockerfile" ]]; then
-      if [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e20-perf5" && -f "$SCRIPT_DIR/docker/Dockerfile.e20" ]] \
+      if [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e21-perf6" && -f "$SCRIPT_DIR/docker/Dockerfile.e21" ]] \
+        && docker image inspect "dsv41-flash-exl3-sm121:e20-perf5" >/dev/null 2>&1; then
+        log "Building $IMAGE (layered on e20-perf5 via docker/Dockerfile.e21)"
+        docker build --memory 24g --memory-swap 24g -f "$SCRIPT_DIR/docker/Dockerfile.e21" -t "$IMAGE" "$SCRIPT_DIR/docker"
+      elif [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e20-perf5" && -f "$SCRIPT_DIR/docker/Dockerfile.e20" ]] \
         && docker image inspect "dsv41-flash-exl3-sm121:e19-perf4" >/dev/null 2>&1; then
         log "Building $IMAGE (layered on e19-perf4 via docker/Dockerfile.e20)"
         docker build --memory 24g --memory-swap 24g -f "$SCRIPT_DIR/docker/Dockerfile.e20" -t "$IMAGE" "$SCRIPT_DIR/docker"

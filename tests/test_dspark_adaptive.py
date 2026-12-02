@@ -1055,5 +1055,45 @@ class EndToEndInterpreterTest(unittest.TestCase):
             print("\n  " + res.stdout.strip().replace("\n", "\n  "))
 
 
+class TauMatrixTests(unittest.TestCase):
+    def test_unset_or_zero_returns_none(self) -> None:
+        self.assertIsNone(da.parse_tau_matrix({}, 5))
+        self.assertIsNone(da.parse_tau_matrix({"DSV41_DSPARK_TAU_MATRIX": ""}, 5))
+        self.assertIsNone(da.parse_tau_matrix({"DSV41_DSPARK_TAU_MATRIX": "0"}, 5))
+
+    def test_parses_ranges_and_extends_short_vectors(self) -> None:
+        spec = "1-2:0.12,0.14,0.15,0.18,0.22;3-4:0.12,0.15,0.25,0.40,0.50"
+        tbl = da.parse_tau_matrix({"DSV41_DSPARK_TAU_MATRIX": spec}, 5)
+        self.assertEqual(tbl[1], (0.12, 0.14, 0.15, 0.18, 0.22))
+        self.assertEqual(tbl[2], (0.12, 0.14, 0.15, 0.18, 0.22))
+        self.assertEqual(tbl[3], (0.12, 0.15, 0.25, 0.40, 0.50))
+        self.assertEqual(tbl[4], (0.12, 0.15, 0.25, 0.40, 0.50))
+        tbl2 = da.parse_tau_matrix({"DSV41_DSPARK_TAU_MATRIX": "1:0.1,0.2"}, 4)
+        self.assertEqual(tbl2[1], (0.1, 0.2, 0.2, 0.2))
+
+    def test_bad_matrix_raises(self) -> None:
+        for bad in ("1-2", "0-2:0.1", "3-2:0.1", "1:1.5", "1:0.1,0.2,0.3,0.4,0.5,0.6", "1:nan"):
+            with self.assertRaises(ValueError, msg=bad):
+                da.parse_tau_matrix({"DSV41_DSPARK_TAU_MATRIX": bad}, 5)
+
+    @unittest.skipUnless(HAVE_TORCH, "needs torch")
+    def test_verify_width_tensor_contiguous_prefix_and_state(self) -> None:
+        import torch
+
+        spec = da.parse_tau_matrix({"DSV41_DSPARK_TAU_MATRIX": "1-2:0.15,0.15,0.15,0.15,0.15;3-4:0.12,0.15,0.30,0.50,0.70"}, 5)
+        st = da.AdaptiveVerify((0.15,), 5, 5, 4, 32, torch.device("cpu"), tau_matrix=spec)
+        # High-confidence structured stream (0.95^5 = 0.774 >= 0.70) keeps full k=5 at B=4,
+        # while moderate prose stream (0.75^1=0.75, 0.75^2=0.56, 0.75^3=0.42, 0.75^4=0.316 < 0.50) trims to 3!
+        conf = torch.tensor([
+            [0.95, 0.95, 0.95, 0.95, 0.95],
+            [0.75, 0.75, 0.75, 0.75, 0.75],
+            [0.50, 0.50, 0.50, 0.50, 0.50],
+            [0.10, 0.99, 0.99, 0.99, 0.99],
+        ], dtype=torch.float32)
+        idx = torch.tensor([0, 1, 2, 3], dtype=torch.int64)
+        st.record(conf, idx)
+        self.assertEqual(st.verify_len.tolist(), [5, 3, 2, 1])
+
+
 if __name__ == "__main__":
     unittest.main()

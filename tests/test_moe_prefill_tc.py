@@ -63,6 +63,11 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(tc.min_rows({"DSV41_MOE_PREFILL_TC_MIN_ROWS": "1"}), 9)
         self.assertEqual(tc.verify_calls({}), 2)
         self.assertEqual(tc.verify_calls({"DSV41_MOE_PREFILL_TC_VERIFY": "0"}), 0)
+        self.assertEqual(tc.fp8_mode({}), 0)
+        self.assertEqual(tc.fp8_mode({"DSV41_MOE_PREFILL_FP8": "1"}), 1)
+        self.assertEqual(tc.fp8_mode({"DSV41_MOE_PREFILL_FP8": "2"}), 2)
+        with self.assertRaises(ValueError):
+            tc.fp8_mode({"DSV41_MOE_PREFILL_FP8": "3"})
 
     def test_decode_levers_step(self) -> None:
         self.assertIn('("moe-prefill-tc", _install_moe_prefill_tc)', (PATCH / "decode_levers.py").read_text())
@@ -151,14 +156,15 @@ class KernelSourceTests(unittest.TestCase):
     def test_rotation_constants_and_codebook(self) -> None:
         self.assertIn("constexpr float kRScale = 0.088388347648f;", CUH)  # ExLlamaV3's 1 / sqrt(128)
         self.assertIn("constexpr int kCbMcg = 1;", CUH)
-        self.assertEqual(CUH.count("dq_dispatch<KG, kCbMcg>("), 2)
-        self.assertEqual(CUH.count("dq_dispatch<KD, kCbMcg>("), 1)
+        self.assertEqual(CUH.count("dq_dispatch<KG, kCbMcg>("), 6)  # 2 BF16 + 4 FP8 (fused gate/up k32 lo/hi)
+        self.assertEqual(CUH.count("dq_dispatch<KD, kCbMcg>("), 3)  # 1 BF16 + 2 FP8 (k32 lo/hi)
 
     def test_shuffles_never_sit_under_a_lane_divergent_branch(self) -> None:
         # Row tests around the Hadamard shuffles are warp votes (else nvcc emulates the collective per
         # shuffle: WARPSYNC + ENDCOLLECTIVE, ~2x the instructions; host_compile.sh checks the SASS).
         self.assertEqual(CUH.count("__any_sync(0xffffffffu, 8 * warp < nrows)"), 1)
         self.assertEqual(CUH.count("__any_sync(0xffffffffu, kRowsW2 * warp < nrows)"), 1)
+        self.assertEqual(CUH.count("__any_sync(0xffffffffu, rbase < nrows)"), 3)
         # Only final epilogue atomic stores may sit inside an `if (r < nrows) { ... }` block; never shuffles.
         for m in re.finditer(r"if \(r < nrows\) \{[^}]*(?:\{[^}]*\}[^}]*)*\}", CUH):
             block = m.group(0)

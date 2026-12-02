@@ -74,8 +74,8 @@ def _load_tool(rel: str, name: str):
 HUB_MODEL = "sfxnz/DeepSeek-V4.1-Flash-1017-EXL3"
 HUB_REV = "2.7bpw-mcg-hq"
 SERVED_NAME = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-IMAGE_TAG = "dsv41-flash-exl3-sm121:e20-perf5"
-PROMOTED_BOOT = "results/2026-12-01-1017-perf5/boot.sh"  # perf5 defaults; earlier results/ stay as history
+IMAGE_TAG = "dsv41-flash-exl3-sm121:e21-perf6"
+PROMOTED_BOOT = "results/2026-12-02-1017-perf6/boot.sh"  # perf6 defaults; earlier results/ stay as history
 RELEASE_KV_CACHE_MEMORY = "6442450944"  # 6.0 GiB (2.28M KV tokens, 4x256K soak verified)
 HUB_DIRNAME = "models--sfxnz--DeepSeek-V4.1-Flash-1017-EXL3"
 HUB_PACK_URL = "https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3"
@@ -1262,7 +1262,7 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertEqual(env["DSV41_INDEXER_EXPANDED_TABLE_LAZY"], "1")
         self.assertEqual(env["DSV41_SWA_META_BATCHED"], "1")
         self.assertEqual(env["DSV41_SWA_META_FUSED"], "1")  # the batched path rides on it
-        self.assertEqual(env["MM_PROCESSOR_CACHE_GB"], "1")
+        self.assertEqual(env["MM_PROCESSOR_CACHE_GB"], "0.25")
         self.assertEqual(env["PREFIX_CACHE_RETENTION_INTERVAL"], "4096")
         self.assertEqual(int(env["PREFIX_CACHE_RETENTION_INTERVAL"]) % 128, 0)  # scheduler block 128
         self.assertEqual(_defaults_row("`--max-num-seqs`"), "| `--max-num-seqs` | 4 |")
@@ -1275,7 +1275,7 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
         for role in ("head", "worker"):
             _, args = image_and_args(res[role])
-            self.assertEqual(args[args.index("--mm-processor-cache-gb") + 1], "1", role)
+            self.assertEqual(args[args.index("--mm-processor-cache-gb") + 1], "0.25", role)
             self.assertEqual(args[args.index("--prefix-cache-retention-interval") + 1], "4096", role)
             env = container_env(res[role])
             self.assertEqual(env["DSV41_KV_PACKED_GROUPS"], "1", role)
