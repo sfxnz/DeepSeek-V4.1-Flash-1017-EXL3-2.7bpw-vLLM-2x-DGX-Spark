@@ -11,9 +11,9 @@ model:
 image:
   base: vllm/vllm-openai:deepseekv41-flash-0909
   digest: sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58
-  # Kernel image e20-perf5 (perf5 frontier campaign): docker/Dockerfile
-  # (from scratch) or docker/Dockerfile.e20 (layered on e19-perf4).
-  local_tag: &image dsv41-flash-exl3-sm121:e20-perf5
+  # Kernel image e21-perf6 (perf6 frontier campaign): docker/Dockerfile
+  # (from scratch) or docker/Dockerfile.e21 (layered on e20-perf5).
+  local_tag: &image dsv41-flash-exl3-sm121:e21-perf6
   build: docker/Dockerfile
 
 engine:
@@ -70,7 +70,7 @@ serve:
     DSV41_ENGRAM_DISK: 1
     LANGUAGE_MODEL_ONLY: 0
     MM_ENCODER_TP_MODE: data
-    MM_PROCESSOR_CACHE_GB: 1
+    MM_PROCESSOR_CACHE_GB: 0.25
     DSV41_IMAGE_16BIT_GRAY: 1
     MAX_NUM_BATCHED_TOKENS: 8192
     FORCE_UNSAFE_CTX: 0
@@ -118,6 +118,7 @@ serve:
     DSV41_INDEXER_WP_GEMV: 1
     DSV41_MOE_PREFILL_TC: 1
     DSV41_MOE_PREFILL_BF16_OUT: 1
+    DSV41_MOE_PREFILL_FP8: 1
     DSV41_MHC_PREFILL_FUSED: 1
     DSV41_SHORT_PROMPT_GRAPH_SIZE: 32
     DSV41_DECODER_REPLAY_ROWS: 2670
@@ -145,6 +146,9 @@ serve:
     DSV41_MODEL_LOOP_RELEASE: 1
     DSV41_ATTN_OUT_DEFER: 1
     DSV41_ENGRAM_POST_INPLACE: 1
+    DSV41_ENGRAM_TOKMAP_CACHE: 1
+    DSV41_APISERVER_PREWARM: 1
+    DSV41_POST_LOAD_TRIM: 1
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: 256
     VLLM_MAX_STOP_STRINGS: 16
 
@@ -172,7 +176,8 @@ readme:
     - Decode levers: "`DSV41_WOA_PREPACK={DSV41_WOA_PREPACK}` (needs the `{IMAGE}` o_proj stage) `DSV41_DSPARK_SPARSE_MARKOV={DSV41_DSPARK_SPARSE_MARKOV}` `DSV41_DSPARK_SPARSE_MARKOV_TOPK={DSV41_DSPARK_SPARSE_MARKOV_TOPK}` `DSV41_DSPARK_MXFP4_GEMV={DSV41_DSPARK_MXFP4_GEMV}` `DSV41_DSPARK_PER_BATCH_DRAFT={DSV41_DSPARK_PER_BATCH_DRAFT}`"
     - Round-3 kernel bundle: "`DSV41_P2B_COOP={DSV41_P2B_COOP}` (coop dataflow MoE kernel widened to `P2B_WIDE_ROWS=32` in `{IMAGE}`) `DSV41_DENSE_GEMV={DSV41_DENSE_GEMV}` (`engram_wkv_tp`, `wo_b`, `wo_a M<=20`, `shared_down M<=24`) `DSV41_MHC_DET_SPLITS={DSV41_MHC_DET_SPLITS}` (`T<=32`) `DSV41_ENGRAM_NATIVE_STAGE={DSV41_ENGRAM_NATIVE_STAGE}` (`DSV41_ENGRAM_NATIVE_MAX_TOKENS={DSV41_ENGRAM_NATIVE_MAX_TOKENS}`, threaded for `n>=16`) `DSV41_ENGRAM_EARLY_HASH={DSV41_ENGRAM_EARLY_HASH}` `DSV41_ATTN_T2R_DEDUP={DSV41_ATTN_T2R_DEDUP}` `DSV41_SWA_META_FUSED={DSV41_SWA_META_FUSED}` `DSV41_SWA_META_BATCHED={DSV41_SWA_META_BATCHED}` `DSV41_MOE_PREP_FUSED={DSV41_MOE_PREP_FUSED}` `DSV41_CANDIDATE_MASK_BOUNDED={DSV41_CANDIDATE_MASK_BOUNDED}` `DSV41_INDEXER_WP_GEMV={DSV41_INDEXER_WP_GEMV}` (set one to `0` to turn it off)"
     - KP add-ons (round 35, on since perf2): "`DSV41_PM_QOS_US={DSV41_PM_QOS_US}` (a CPU wake-up latency request through `/dev/cpu_dma_latency`, host-wide while the serve runs) `DSV41_ENGRAM_WKV_TP={DSV41_ENGRAM_WKV_TP}` (Engram wkv column-parallel, half the rows per rank) `DSV41_MHC_DET_OVERLAP={DSV41_MHC_DET_OVERLAP}` (det mHC prenorm GEMM + sinkhorn under the next all-reduce); `0` turns one off"
-    - Prefill MoE: "`DSV41_MOE_PREFILL_TC={DSV41_MOE_PREFILL_TC}` `DSV41_MOE_PREFILL_BF16_OUT={DSV41_MOE_PREFILL_BF16_OUT}` (tensor-core EXL3 routed-MoE kernel with 2-CTA/SM cooperative gu_kernel, L2-slab pre-rotation, and Blackwell hardware bf16x2 `REDG` output epilogue for calls of >= 9 rows, prebuilt in `{IMAGE}`; self-checked and verified against the stock path at boot; `0` = stock `exl3_moe` / fat path)"
+    - Prefill MoE: "`DSV41_MOE_PREFILL_TC={DSV41_MOE_PREFILL_TC}` `DSV41_MOE_PREFILL_BF16_OUT={DSV41_MOE_PREFILL_BF16_OUT}` `DSV41_MOE_PREFILL_FP8={DSV41_MOE_PREFILL_FP8}` (tensor-core EXL3 routed-MoE kernel with fused Cauchy-Schwarz per-row FP8 E4M3 `m16n8k32` v4 gate/up and down kernels, 2-CTA/SM occupancy, L2-slab pre-rotation, and Blackwell hardware bf16x2 `REDG` output epilogue for calls of >= 9 rows, prebuilt in `{IMAGE}`; self-checked and verified against the stock path at boot; `DSV41_MOE_PREFILL_FP8=0` restores fp16 `m16n8k16`, `DSV41_MOE_PREFILL_TC=0` restores stock `exl3_moe` / fat path)"
+    - Startup & UMA hygiene: "`DSV41_ENGRAM_TOKMAP_CACHE={DSV41_ENGRAM_TOKMAP_CACHE}` (disk-cached compressed Engram token map on both ranks), `DSV41_APISERVER_PREWARM={DSV41_APISERVER_PREWARM}` (background APIServer module prewarm + non-blocking deferred `freeze_gc_heap`), `DSV41_POST_LOAD_TRIM={DSV41_POST_LOAD_TRIM}` (post-load worker `gc.collect()` + `malloc_trim(0)`)"
     - Prefill mHC fusion: "`DSV41_MHC_PREFILL_FUSED={DSV41_MHC_PREFILL_FUSED}` (bit-exact fused `mhc_prefill_mega` + `li_mega` + `post_only`/`li_only` + Sinkhorn coef cubin for eager prefill T >= 25, prebuilt in `{IMAGE}`; zero TileLang JIT on warmup; self-checked bitwise at boot; `0` = stock TileLang)"
     - Decoder replay (CED prefill skip): "`DSV41_DECODER_REPLAY_ROWS={DSV41_DECODER_REPLAY_ROWS}`: in eager prefill steps layer 20 writes its KV for every row and layers 20-39 run on kept rows only: W >= 2414 keeps each prompt's last W rows (exact), 128 keeps each chunk's last 128 rows (the upstream/DeepSeek approximation), 0 is off; SWA blocks of skipped rows stay out of the prefix cache, so a later prompt reuses a trimmed prompt's KV only if it diverges no earlier than 64 tokens before the prompt's last 128-token boundary (with the prefix-end fallback), or at a shared-prefix junction: the second request sharing a system prompt keeps up to 2542 more decoder rows ending there and the third hits it, as with stock e15"
     - Prefix-end fallback: "`DSV41_PREFIX_END_FALLBACK={DSV41_PREFIX_END_FALLBACK}`: SWA groups also keep the prefix-cache tail one 128-token hit unit below each prompt end (and shared-prefix junction), so every resend or follow-up that diverges at the prompt end hits within 192 tokens; e15 alone misses for about half of all prompt lengths (0 = stock)"
@@ -200,16 +205,16 @@ readme:
 
 measured:
   decode:
-    conditions: "perf5 frontier stack, image dsv41-flash-exl3-sm121:e20-perf5 (sha256:d20ddb19326d), pack sfxnz/DeepSeek-V4.1-Flash-1017-EXL3 @ 2.7bpw-mcg-hq, 2x DGX Spark GB10 TP=2 with steady host clock lock: `DROP_HOST_CACHES=1 SKIP_DOWNLOAD=1 AUDIT=strict ./run.sh`. Cold startup (idle host): 91.26 s vLLM (:8001) / 91.32 s gateway (:8000) / 96.65 s total post-warmup (-14.4% vs 112.95 s; 13.07 GB/s 40-shard pinned O_DIRECT + RoCE co-load, 19.56 GB/s DSpark, 0 safe_open fallbacks, 0 TileLang JIT). KV cache: 6.0 GiB (2,278,965 tokens, +20.0% vs e19-perf4, 4.56x @ 500K; 4x256K 1.024M-token resident soak PASS with min MemAvailable 5.49/4.12 GiB, 0 B swap-out on spark2, 81 MiB on spark1). Cold prefill (pp_novel, :8001): 4K 2,404.5 tok/s (+4.9%), 16K 3,325.8 tok/s (+6.2%), 64K 3,568.1 tok/s (peak 3,660.8 tok/s, +8.4%). Short-prompt cold TTFT (27-117 tok): 145.0-197.6 ms (:8001) / 135.3-199.3 ms (:8000), -17.0% to -26.8%. Decode (uniform k=5): C1 greedy 51.7 tok/s prose (52.1 ms/step) / 105.5 tok/s structured (55.7 ms/step), L.A.I.L 39.4-42.2 tok/s; C4 distinct structured 275.3-276.2 tok/s (+34.4-34.8%, TTFT 226.4 ms -37.6%), prose 98.1-107.1 tok/s (10-run median 102.7; Pareto 1-2:5,3-4:3 toggle gives 105.1 tok/s at 84.7 ms inter-chunk). Quality: quality_eval --full 14/14 PASS (nll=0.144748, gsm8k=98/100, gsm8k_think=38/40, mmlu=210/228, needle=9/9, tools=100%, vision=Red) and --api 8/8 PASS (0 violations). 0 disarms on both ranks."
+    conditions: "perf6 frontier stack, image dsv41-flash-exl3-sm121:e21-perf6 (sha256:eb3ab3111d2a), pack sfxnz/DeepSeek-V4.1-Flash-1017-EXL3 @ 2.7bpw-mcg-hq, 2x DGX Spark GB10 TP=2 with steady host clock lock: `DROP_HOST_CACHES=1 SKIP_DOWNLOAD=1 AUDIT=strict ./run.sh`. Cold startup (idle host, warm tokmap cache): 80.52 s vLLM (:8001) / 80.62 s gateway (:8000) / 87.23 s total post-warmup (-10.74 s / -11.8% ready vs 91.26 s, -9.7% total vs 96.65 s; 0 pages swapped on spark2; non-blocking deferred freeze_gc_heap cuts APIServer stall 8.32 s -> 4 ms; final promoted back-to-back boot 96.26 s ready / 106.95 s total, 0 spark2 swap-out). KV cache: 6.0 GiB (2,278,965 tokens, 4.56x @ 500K, physical swap-free UMA ceiling confirmed; 4x256K 1.024M-token resident soak PASS in 304.1 s vs 338.5 s (+11.3% faster), 0 preemptions, 0 B spark2 swap-out, min MemAvailable 4.28/3.85 GiB). Cold prefill (pp_novel, :8001, DSV41_MOE_PREFILL_FP8=1): 4K 2,632.4 tok/s (+9.5%), 16K 3,550.1 tok/s (+6.7%), 64K 3,875.5 tok/s (peak 3,887.9 tok/s, +8.6% median); warm 64K 3,751.9 tok/s (+10.1%). Short-prompt cold TTFT (15-26 tok): 101.8-108.3 ms (:8001) / 103.6-119.2 ms (:8000). Decode (uniform k=5): C1 greedy 50.6 tok/s prose (52.3 ms/step) / 103.2 tok/s structured (57.0 ms/step), L.A.I.L 40.9 tok/s (40.3-41.9); C4 distinct structured 274.2 tok/s (TTFT 233 ms), prose 101.9 tok/s (95.7-103.7, 98.0 ms/step). Quality & hardware audit: compute-sanitizer memcheck + synccheck 0 errors (42 shapes), quality_eval --full 14/14 PASS (mean_nll=0.144616 vs e20-perf5 0.144748, gsm8k=97/100, gsm8k_think=39/40, mmlu=207/228, needle=9/9, tools=100%, vision=Red) and --api 8/8 PASS (0 violations). 0 disarms on both ranks."
     units: {decode: tok/s per stream (median), aggregate: tok/s, ttft_p50: s}
     rows:
-      - {phase: prose, concurrency: 1, decode: "51.7", aggregate: "51.7", ttft_p50: "0.18", evidence: results/2026-12-01-1017-perf5/c1_decode.txt}
+      - {phase: prose, concurrency: 1, decode: "50.6", aggregate: "50.6", ttft_p50: "0.18", evidence: results/2026-12-02-1017-perf6/c1_decode.txt}
       - {phase: prose, concurrency: 2, decode: "38.5", aggregate: "74.6", ttft_p50: "0.21", evidence: results/2026-10-19-1017-perf2/FINAL/c2_prose.txt}
-      - {phase: structured, concurrency: 1, decode: "105.5", aggregate: "105.5", ttft_p50: "0.19", evidence: results/2026-12-01-1017-perf5/c1_decode.txt}
+      - {phase: structured, concurrency: 1, decode: "103.2", aggregate: "103.2", ttft_p50: "0.19", evidence: results/2026-12-02-1017-perf6/c1_decode.txt}
       - {phase: structured, concurrency: 2, decode: "91.7", aggregate: "183.4", ttft_p50: "0.20", evidence: results/2026-10-19-1017-perf2/FINAL/c2_structured.txt}
-      - {phase: prose_distinct, concurrency: 4, decode: "26.7", aggregate: "98.1", ttft_p50: "0.27", evidence: results/2026-12-01-1017-perf5/c4_distinct.txt}
-      - {phase: structured_distinct, concurrency: 4, decode: "68.9", aggregate: "275.3", ttft_p50: "0.23", evidence: results/2026-12-01-1017-perf5/c4_distinct.txt}
-      - {phase: lail_prose, concurrency: 1, decode: "39.4", aggregate: "39.4", ttft_p50: "0.24", evidence: results/2026-12-01-1017-perf5/lail_prose.txt}
+      - {phase: prose_distinct, concurrency: 4, decode: "26.6", aggregate: "101.9", ttft_p50: "0.33", evidence: results/2026-12-02-1017-perf6/c4_distinct_uniform.txt}
+      - {phase: structured_distinct, concurrency: 4, decode: "68.6", aggregate: "274.2", ttft_p50: "0.23", evidence: results/2026-12-02-1017-perf6/c4_distinct_uniform.txt}
+      - {phase: lail_prose, concurrency: 1, decode: "40.9", aggregate: "40.9", ttft_p50: "0.26", evidence: results/2026-12-02-1017-perf6/lail_prose.txt}
 
 links:
   model: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017

@@ -1607,3 +1607,147 @@ def _p_engine_core_prewarm():
 
 
 _on_import("vllm.v1.engine.core", "engine_core_prewarm", _p_engine_core_prewarm)
+
+
+# Engram compressed token-map disk cache (docker/patch/engram_tokmap_cache.py):
+# avoids loading AutoTokenizer and scanning 129K vocab on both TP worker ranks per boot.
+def _p_engram_tokmap_cache():
+    import engram_tokmap_cache
+
+    state = engram_tokmap_cache.install()
+    if state == "off":
+        raise _PatchSkip(f"{engram_tokmap_cache.ENV_FLAG}=0")
+    return state
+
+
+_on_import("vllm.v1.worker.gpu_worker", "engram_tokmap_cache", _p_engram_tokmap_cache)
+
+
+# Hide APIServer post-init module imports behind Worker weight loading and defer lifespan freeze_gc_heap().
+def _p_apiserver_prewarm():
+    import contextlib
+    import functools
+    import gc
+    import importlib
+    import os
+    import threading
+    from vllm.entrypoints.launchers.api_server import entry
+
+    if os.environ.get("DSV41_APISERVER_PREWARM", "1").strip() in ("", "0", "false", "False"):
+        raise _PatchSkip("DSV41_APISERVER_PREWARM=0")
+    orig_build = entry.build_async_engine_client_from_engine_args
+    if getattr(orig_build, "_dsv41_apiserver_prewarm", False):
+        return "already installed"
+
+    def _prewarm_worker():
+        for mod in (
+            "vllm.entrypoints.launchers.app",
+            "vllm.entrypoints.launchers.api_server.routers",
+            "vllm.entrypoints.launchers.api_server.app_state",
+            "vllm.renderers.online_renderer",
+            "vllm.renderers.online_derenderer",
+            "vllm.tool_parsers",
+            "vllm.reasoning",
+        ):
+            try:
+                importlib.import_module(mod)
+            except Exception:
+                pass
+        try:
+            gc.collect()
+        except Exception:
+            pass
+
+    @contextlib.asynccontextmanager
+    @functools.wraps(orig_build)
+    async def wrapped_build(*args, **kwargs):
+        timer = threading.Timer(5.0, _prewarm_worker)
+        timer.daemon = True
+        timer.start()
+        try:
+            async with orig_build(*args, **kwargs) as client:
+                timer.cancel()
+                yield client
+        finally:
+            timer.cancel()
+
+    wrapped_build._dsv41_apiserver_prewarm = True
+    entry.build_async_engine_client_from_engine_args = wrapped_build
+    return "armed"
+
+
+_on_import("vllm.entrypoints.launchers.api_server.entry", "apiserver_prewarm", _p_apiserver_prewarm)
+
+
+def _p_apiserver_defer_gc_freeze():
+    import os
+    from vllm.entrypoints.launchers.utils import server_utils
+
+    if os.environ.get("DSV41_APISERVER_PREWARM", "1").strip() in ("", "0", "false", "False"):
+        raise _PatchSkip("DSV41_APISERVER_PREWARM=0")
+    orig_freeze = server_utils.freeze_gc_heap
+    if getattr(orig_freeze, "_dsv41_deferred", False):
+        return "already installed"
+
+    def _deferred_freeze_gc_heap():
+        import asyncio
+        import ctypes
+        import time
+
+        def _run():
+            t0 = time.monotonic()
+            orig_freeze()
+            try:
+                ctypes.CDLL(None).malloc_trim(0)
+            except Exception:
+                pass
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            print(f"dsv41: apiserver deferred freeze_gc_heap+malloc_trim done ({dt_ms:.1f} ms)", flush=True)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            _run()
+            return
+        loop.call_later(2.0, _run)
+        print("dsv41: apiserver freeze_gc_heap deferred 2.0s", flush=True)
+
+    _deferred_freeze_gc_heap._dsv41_deferred = True
+    server_utils.freeze_gc_heap = _deferred_freeze_gc_heap
+    return "armed"
+
+
+_on_import("vllm.entrypoints.launchers.utils.server_utils", "apiserver_defer_gc_freeze", _p_apiserver_defer_gc_freeze)
+
+
+# Return freed glibc loader heap arenas to UMA right after Worker.load_model().
+def _p_post_load_trim():
+    import ctypes
+    import functools
+    import gc
+    import os
+    from vllm.v1.worker.gpu_worker import Worker
+
+    if os.environ.get("DSV41_POST_LOAD_TRIM", "1").strip() in ("", "0", "false", "False"):
+        raise _PatchSkip("DSV41_POST_LOAD_TRIM=0")
+    orig_load = Worker.load_model
+    if getattr(orig_load, "_dsv41_post_load_trim", False):
+        return "already installed"
+
+    @functools.wraps(orig_load)
+    def wrapped_load(self, *args, **kwargs):
+        res = orig_load(self, *args, **kwargs)
+        gc.collect()
+        try:
+            ctypes.CDLL(None).malloc_trim(0)
+        except Exception:
+            pass
+        print("dsv41: post-load gc+malloc_trim done", flush=True)
+        return res
+
+    wrapped_load._dsv41_post_load_trim = True
+    Worker.load_model = wrapped_load
+    return "armed"
+
+
+_on_import("vllm.v1.worker.gpu_worker", "post_load_trim", _p_post_load_trim)

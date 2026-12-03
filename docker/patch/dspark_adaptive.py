@@ -70,6 +70,7 @@ LOG_DISARMED = "dsv41: dspark adaptive verify DISABLED ->"
 
 ENV_FLAG = "DSV41_DSPARK_ADAPTIVE"
 ENV_TAU = "DSV41_DSPARK_TAU"
+ENV_TAU_MATRIX = "DSV41_DSPARK_TAU_MATRIX"
 ENV_VERIFY_MAX = "DSV41_DSPARK_VERIFY_MAX"
 DEFAULT_TAU = 0.15  # TensorFold C5 default (cut where the confidence product < 0.15)
 # Levers that change the drafts or their confidences behind this one's back.
@@ -98,31 +99,95 @@ def settings(env, k: int) -> tuple[tuple[float, ...], int]:
     return taus, cap
 
 
+def parse_tau_matrix(env, k: int) -> dict[int, tuple[float, ...]] | None:
+    """Parse optional DSV41_DSPARK_TAU_MATRIX into {batch_size: (tau_1, ..., tau_k)}.
+
+    Syntax: semicolon-separated `range:t1,t2,...,tk` entries, where `range` is `b` or `lo-hi`
+    (1-based inclusive batch sizes) and values are floats in [0, 1] (a single value or shorter
+    list extends with its last entry to length k). Returns None when unset or empty.
+    Example: `1-2:0.12,0.14,0.15,0.18,0.22;3-4:0.12,0.15,0.25,0.40,0.50`
+    """
+    raw = (env.get(ENV_TAU_MATRIX, "") or "").strip()
+    if not raw or raw == "0":
+        return None
+    table: dict[int, tuple[float, ...]] = {}
+    for entry in raw.split(";"):
+        entry = entry.strip()
+        if not entry:
+            continue
+        if ":" not in entry:
+            raise ValueError(f"{ENV_TAU_MATRIX}={raw!r}: missing ':' in {entry!r}")
+        rng_s, vals_s = entry.split(":", 1)
+        rng_s = rng_s.strip()
+        if "-" in rng_s:
+            lo_s, hi_s = rng_s.split("-", 1)
+            lo, hi = int(lo_s.strip()), int(hi_s.strip())
+        else:
+            lo = hi = int(rng_s)
+        if lo < 1 or hi < lo:
+            raise ValueError(f"{ENV_TAU_MATRIX}={raw!r}: bad batch range {rng_s!r}")
+        try:
+            vals = [float(v.strip()) for v in vals_s.split(",") if v.strip() != ""]
+        except ValueError as exc:
+            raise ValueError(f"{ENV_TAU_MATRIX}={raw!r}: bad float in {vals_s!r}") from exc
+        if not vals or len(vals) > k or any(math.isnan(v) or not 0.0 <= v <= 1.0 for v in vals):
+            raise ValueError(f"{ENV_TAU_MATRIX}={raw!r}: want 1..{k} floats in [0, 1], got {vals_s!r}")
+        if len(vals) < k:
+            vals.extend([vals[-1]] * (k - len(vals)))
+        vec = tuple(vals)
+        for b in range(lo, hi + 1):
+            table[b] = vec
+    if not table:
+        raise ValueError(f"{ENV_TAU_MATRIX}={raw!r}: no valid entries")
+    return table
+
+
 def conflicts(env) -> list[str]:
     return [name for name in CONFLICTS if (env.get(name, "0") or "0").strip() not in ("", "0")]
 
 
-def verify_width(confidence, tau: float, cap: int):
+def verify_width(confidence, tau, cap: int):
     """[R, k] per-draft acceptance probabilities -> [R] int32 verify width in [1, cap].
 
-    Survival is non-increasing, so counting the positions at or above tau counts
-    the leading ones. NaN survival counts as below tau.
+    `tau` may be a scalar float or a [1, k] / [k] threshold tensor for depth-escalating
+    cutoffs. When per-depth thresholds are given, we enforce a strictly contiguous prefix
+    via cumulative product of `(survival >= tau)` along dim=1. NaN counts as below tau.
     """
     import torch
 
     survival = torch.cumprod(confidence.float(), dim=1)
+    if isinstance(tau, torch.Tensor):
+        ok = (survival >= tau).to(torch.int32)
+        prefix = torch.cumprod(ok, dim=1)
+        return prefix.sum(dim=1).clamp_(1, cap).to(torch.int32)
     return (survival >= tau).sum(dim=1).clamp_(1, cap).to(torch.int32)
 
 
 class AdaptiveVerify:
     """Per-rank state. Buffers are persistent, so captured graphs read the current step's values."""
 
-    def __init__(self, tau, cap: int, k: int, max_num_reqs: int, max_num_tokens: int, device):
+    def __init__(self, tau, cap: int, k: int, max_num_reqs: int, max_num_tokens: int, device, tau_matrix=None):
         import torch
 
         # tau: one float, or one per batch size (the last holds for larger batches).
         self.taus = (float(tau),) if isinstance(tau, (int, float)) else tuple(float(t) for t in tau)
         self.cap, self.k = cap, k
+        self.tau_matrix_spec = tau_matrix
+        self.tau_table = None
+        if tau_matrix:
+            rows = []
+            max_defined = max(tau_matrix)
+            for b in range(max_num_reqs + 1):
+                bb = max(1, b)
+                if bb in tau_matrix:
+                    vec = tau_matrix[bb]
+                elif bb > max_defined:
+                    vec = tau_matrix[max_defined]
+                else:
+                    scalar = self.taus[min(bb, len(self.taus)) - 1]
+                    vec = (scalar,) * k
+                rows.append(vec)
+            self.tau_table = torch.tensor(rows, dtype=torch.float32, device=device)
         # Verify width per request state; k (nothing masked) until the drafter records one.
         self.verify_len = torch.full((max_num_reqs,), k, dtype=torch.int32, device=device)
         # This step's widths, snapshotted by prepare(): the MoE remap and the rejection
@@ -164,7 +229,10 @@ class AdaptiveVerify:
         cut = expanded_local_pos > self.step_len[expanded_idx_mapping]
         return draft_sampled.masked_fill(cut, -1)
 
-    def tau_for(self, num_reqs: int) -> float:
+    def tau_for(self, num_reqs: int):
+        if self.tau_table is not None:
+            idx = min(max(int(num_reqs), 1), self.tau_table.shape[0] - 1)
+            return self.tau_table[idx : idx + 1]
         return self.taus[min(max(num_reqs, 1), len(self.taus)) - 1]
 
     def record(self, confidence, idx_mapping) -> None:
@@ -230,10 +298,13 @@ def arm(runner, env) -> str:
             raise RuntimeError(reason)
         k = int(runner.num_speculative_steps)
         taus, cap = settings(env, k)
+        tau_matrix = parse_tau_matrix(env, k)
         routers = _target_routers(runner.model)
         if not routers:
             raise RuntimeError("the target model has no MoE router")
-        state = AdaptiveVerify(taus, cap, k, runner.max_num_reqs, runner.max_num_tokens, runner.device)
+        state = AdaptiveVerify(
+            taus, cap, k, runner.max_num_reqs, runner.max_num_tokens, runner.device, tau_matrix=tau_matrix
+        )
     except Exception as exc:  # noqa: BLE001 - a refusal leaves the stock serve
         print(f"dsv41: dspark adaptive verify DISABLED -> stock verify: {exc!r}", flush=True)
         return "disarmed"
@@ -241,9 +312,10 @@ def arm(runner, env) -> str:
         router._dsv41_av_remap = state.remap
     runner.speculator.enable_adaptive_verification = True  # confidences in the draft graph
     _STATE = state
-    mode = "A/A, nothing masked" if not any(taus) and cap == k else "masking"
+    mode = "A/A, nothing masked" if not any(taus) and not tau_matrix and cap == k else "masking"
+    mat_desc = f" tau_matrix={env.get(ENV_TAU_MATRIX, '').strip()}" if tau_matrix else ""
     print(
-        f"dsv41: dspark adaptive verify armed (tau={','.join(f'{t:g}' for t in taus)} verify_max={cap} k={k}, {mode}; "
+        f"dsv41: dspark adaptive verify armed (tau={','.join(f'{t:g}' for t in taus)}{mat_desc} verify_max={cap} k={k}, {mode}; "
         f"masked rows reuse their anchor's experts in {len(routers)} MoE layers)",
         flush=True,
     )

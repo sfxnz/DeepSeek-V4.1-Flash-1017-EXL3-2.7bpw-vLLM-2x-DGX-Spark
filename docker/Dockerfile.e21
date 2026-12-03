@@ -1,0 +1,28 @@
+# e21-perf6 (perf6 frontier optimization image): e20-perf5 +
+# - EXL3 -> FP8 E4M3 m16n8k32 prefill MoE kernels (DSV41_MOE_PREFILL_FP8=1/2, 1.23-1.30x layer speedup)
+# - Batch- and position-aware DSpark adaptive verify tau matrix (DSV41_DSPARK_TAU_MATRIX)
+# - Engram compressed token-map disk cache (DSV41_ENGRAM_TOKMAP_CACHE=1)
+# - APIServer background module prewarm + non-blocking deferred freeze_gc_heap (DSV41_APISERVER_PREWARM=1)
+# - Post-load worker gc.collect + malloc_trim(0) and slimmed EngineCore prewarm (DSV41_POST_LOAD_TRIM=1)
+#
+#   docker build --memory 24g --memory-swap 24g -f docker/Dockerfile.e21 -t dsv41-flash-exl3-sm121:e21-perf6 \
+#     --build-arg DSV41_GIT_REV=$(git rev-parse HEAD) \
+#     --build-arg DSV41_TREE_DIFF=$(git diff HEAD --binary -- docker | sha256sum | cut -c1-64) docker
+FROM dsv41-flash-exl3-sm121:e20-perf5
+
+COPY patch /opt/dsv41-patch
+
+# 1. Install updated lazy MetaPathFinder sitecustomize.py.
+RUN cp /opt/dsv41-patch/sitecustomize.py /usr/lib/python3.12/sitecustomize.py \
+ && python3 -m py_compile /usr/lib/python3.12/sitecustomize.py
+
+# 2. Prebuild updated moe_prefill_tc (with FP8 E4M3 m16n8k32 v4 kernels) into /opt/dsv41-moe-prefill-tc/<source_tag>/.
+RUN DSV41_SKIP_SITECUSTOMIZE=1 TORCH_CUDA_ARCH_LIST=12.1a MAX_JOBS=4 python3 /opt/dsv41-patch/moe_prefill_tc.py \
+      --prebuild /opt/dsv41-moe-prefill-tc --arch 121a \
+ && DSV41_SKIP_SITECUSTOMIZE=1 python3 -c "import sys, torch; sys.path.insert(0, '/opt/dsv41-patch'); import moe_prefill_tc as m; tag = m.source_tag(); mod = m._load_prebuilt(tag); assert mod is not None and int(mod.ABI) == 1 and hasattr(mod, 'moe_prefill_tc') and hasattr(mod, 'moe_prefill_tc_fp8'), tag; print('moe_prefill_tc fp8_v4 prebuilt ok', tag)" \
+ && find /opt/dsv41-moe-prefill-tc -name '*.o' -delete
+
+LABEL dsv41.recipe.patches="shapes,mrow,cfg1,codebook,fshift,srcsort,coop,dataflow,kbits,rows32,b12x_smalls,fix_o_proj_woa_fp8,woa_prepack,moe_prefill_tc_fp8,dense_gemv_prebuilt,engram_native_aio_t24,mhc_det_t32,mhc_prefill_mega,engram_eager_safe,odirect_coload,lazy_sitecustomize,dualrail_nccl_split,dspark_mxfp4_moe,dspark_per_batch_draft,dspark_tau_matrix,engram_async_c0,engram_tokmap_cache,apiserver_prewarm,post_load_trim"
+ARG DSV41_GIT_REV=unknown
+ARG DSV41_TREE_DIFF=unknown
+LABEL dsv41.recipe.git_rev="$DSV41_GIT_REV" dsv41.recipe.tree_diff_sha256="$DSV41_TREE_DIFF"

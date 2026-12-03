@@ -54,6 +54,8 @@ LOG_TEMPS = "dsv41: moe prefill tc: exl3_moe scratch allocated at the first stoc
 DEFAULT_VERIFY = 2
 TOL_MAX = 2e-2
 TOL_RMS = 5e-3
+TOL_FP8_COS = 0.996
+TOL_FP8_RMS = 0.08
 
 HERE = Path(__file__).resolve().parent
 SOURCES = ("moe_prefill_tc.cu", "moe_prefill_tc.cuh")
@@ -61,7 +63,8 @@ PREBUILT_ROOT = Path("/opt/dsv41-moe-prefill-tc")
 MODULE_PREFIX = "dsv41_moe_prefill_tc_"
 
 _STATE = {"armed": True, "bypass": False, "checked": False, "verify_left": DEFAULT_VERIFY,
-          "min_rows": DEFAULT_MIN_ROWS, "bf16_out": False, "reasons": set(), "lazy_temps": False, "temps_logged": False}
+          "min_rows": DEFAULT_MIN_ROWS, "bf16_out": False, "fp8_mode": 0, "reasons": set(),
+          "lazy_temps": False, "temps_logged": False}
 
 # build_exl3_fused_state's exl3_moe scratch allocation (vllm_exl3 d3cfd39 + widen_p2b_kbits, e15-kbits), and
 # its lazy replacement: the key is kept on the layer, the tensors come from ensure_temps().
@@ -139,6 +142,15 @@ def enabled(env=None) -> bool:
 def bf16_out_enabled(env=None) -> bool:
     env = os.environ if env is None else env
     return (env.get("DSV41_MOE_PREFILL_BF16_OUT", "0") or "0") == "1"
+
+
+def fp8_mode(env=None) -> int:
+    env = os.environ if env is None else env
+    raw = (env.get("DSV41_MOE_PREFILL_FP8", "0") or "0").strip()
+    val = int(raw)
+    if val not in (0, 1, 2):
+        raise ValueError(f"DSV41_MOE_PREFILL_FP8={raw!r} (want 0, 1, or 2)")
+    return val
 
 
 def min_rows(env=None) -> int:
@@ -284,16 +296,31 @@ def run(mod, x2d, ids, weights, layer, inners, expert_map, limit, map_topk_to_lo
     slots = tokens * topk
     out_dtype = torch.bfloat16 if (_STATE["bf16_out"] and x2d.dtype == torch.bfloat16) else torch.float32
     out = torch.zeros(tokens, hidden, dtype=out_dtype, device=dev)
-    a2 = torch.empty(slots, inter, dtype=torch.float16, device=dev)
     items1 = torch.empty(4 * (-(-slots // int(mod.MT1)) + n_exp), dtype=torch.int32, device=dev)
     items2 = torch.empty(4 * (-(-slots // int(mod.MT2)) + n_exp), dtype=torch.int32, device=dev)
     ctrl = torch.empty(4, dtype=torch.int32, device=dev)
     p = layer._exl3_ptrs
-    mod.moe_prefill_tc(
-        x2d.contiguous(), out, token_sorted, weight_sorted.contiguous(), counts,
-        *(p[n] for n in PTR_NAMES), a2, items1, items2, ctrl,
-        int(layer._exl3_k), int(layer._exl3_k_d), float(limit) if (limit is not None and limit > 0) else 0.0,
-    )
+    lim = float(limit) if (limit is not None and limit > 0) else 0.0
+    mode = int(_STATE["fp8_mode"])
+    if mode in (1, 2):
+        if mode == 1:
+            a2 = torch.empty(slots, inter, dtype=torch.uint8, device=dev)
+            a2_scale = torch.empty(inter // 128, slots, dtype=torch.float32, device=dev)
+        else:
+            a2 = torch.empty(slots, inter, dtype=torch.float16, device=dev)
+            a2_scale = torch.empty(0, dtype=torch.float32, device=dev)
+        mod.moe_prefill_tc_fp8(
+            x2d.contiguous(), out, token_sorted, weight_sorted.contiguous(), counts,
+            *(p[n] for n in PTR_NAMES), a2, a2_scale, items1, items2, ctrl,
+            int(layer._exl3_k), int(layer._exl3_k_d), lim, mode,
+        )
+    else:
+        a2 = torch.empty(slots, inter, dtype=torch.float16, device=dev)
+        mod.moe_prefill_tc(
+            x2d.contiguous(), out, token_sorted, weight_sorted.contiguous(), counts,
+            *(p[n] for n in PTR_NAMES), a2, items1, items2, ctrl,
+            int(layer._exl3_k), int(layer._exl3_k_d), lim,
+        )
     return out
 
 
@@ -313,6 +340,27 @@ def compare(out, ref) -> tuple[bool, float, float]:
     mx = float(d.abs().max() / r.abs().max().clamp_min(1e-30))
     rms = float(d.pow(2).mean().sqrt() / r.pow(2).mean().sqrt().clamp_min(1e-30))
     return (mx <= TOL_MAX and rms <= TOL_RMS), mx, rms
+
+
+def compare_fp8(out, ref) -> tuple[bool, float, float]:
+    """(ok, cos, rms(d) / rms(ref)) in fp64 for opt-in FP8 E4M3 prefill mode."""
+    import torch
+
+    o, r = out.double(), ref.double()
+    fo, fr = torch.isfinite(o), torch.isfinite(r)
+    if not torch.equal(fo, fr):
+        return False, 0.0, float("inf")
+    o, r = o[fr], r[fr]
+    if r.numel() == 0:
+        return True, 1.0, 0.0
+    on = float(o.norm())
+    rn = float(r.norm())
+    if rn == 0.0 and on == 0.0:
+        return True, 1.0, 0.0
+    d = o - r
+    cos = float(torch.dot(o, r) / max(on * rn, 1e-30))
+    rms = float(d.pow(2).mean().sqrt() / r.pow(2).mean().sqrt().clamp_min(1e-30))
+    return (cos >= TOL_FP8_COS and rms <= TOL_FP8_RMS), cos, rms
 
 
 def synthetic_case(n_exp: int, hidden: int, dtype, device, topk: int = 6, rows: int = 256):
@@ -369,8 +417,16 @@ def install() -> str:
     _STATE["min_rows"] = min_rows()
     _STATE["verify_left"] = verify_calls()
     _STATE["bf16_out"] = bf16_out_enabled()
+    _STATE["fp8_mode"] = fp8_mode()
     map_local = exl3.map_topk_to_local
     scratch = install_lazy_temps(exl3)
+
+    def _score(out, ref) -> tuple[bool, str]:
+        if _STATE["fp8_mode"] in (1, 2):
+            ok, cos, rms = compare_fp8(out, ref)
+            return ok, f"cos {cos:.6f}, rms_rel {rms:.3g}"
+        ok, mx, rms = compare(out, ref)
+        return ok, f"max_rel {mx:.3g}, rms_rel {rms:.3g}"
 
     def fallback(*args):
         """A stock call: exl3_moe's scratch exists from here on (allocated once, LOG_TEMPS)."""
@@ -395,13 +451,14 @@ def install() -> str:
         x, ids, w = synthetic_case(len(inners), int(x2d.shape[1]), x2d.dtype, x2d.device)
         out = run(mod, x, ids, w, layer, inners, None, limit, map_local)
         ref = stock(x, ids, w, layer, inners, None, limit)
-        ok, mx, rms = compare(out, ref)
+        ok, detail = _score(out, ref)
         if not ok:
-            _disarm(f"self-check vs stock failed (max_rel {mx:.3g}, rms_rel {rms:.3g})")
+            _disarm(f"self-check vs stock failed ({detail})")
             return False
-        print(f"dsv41: moe prefill tc self-check ok (synthetic 256 rows vs stock: max_rel {mx:.3g}, rms_rel {rms:.3g}; "
+        fp8_tag = f", fp8={_STATE['fp8_mode']}" if _STATE["fp8_mode"] else ""
+        print(f"dsv41: moe prefill tc self-check ok (synthetic 256 rows vs stock: {detail}; "
               f"K_gu/K_d {layer._exl3_k}/{layer._exl3_k_d}; min rows {_STATE['min_rows']}, "
-              f"verify {_STATE['verify_left']}, out={'bf16' if _STATE['bf16_out'] else 'fp32'})", flush=True)
+              f"verify {_STATE['verify_left']}, out={'bf16' if _STATE['bf16_out'] else 'fp32'}{fp8_tag})", flush=True)
         return True
 
     def apply_exl3_fused_moe(x2d, ids, weights, layer, inners, expert_map, limit=None):
@@ -428,9 +485,9 @@ def install() -> str:
         if _STATE["verify_left"] > 0:
             _STATE["verify_left"] -= 1
             ref = stock(*args)
-            ok, mx, rms = compare(out, ref)
+            ok, detail = _score(out, ref)
             if not ok:
-                _disarm(f"verify of a {int(x2d.shape[0])}-row call failed (max_rel {mx:.3g}, rms_rel {rms:.3g})")
+                _disarm(f"verify of a {int(x2d.shape[0])}-row call failed ({detail})")
                 return ref
         layer._exl3_last_apply = "prefill_tc"
         return out
