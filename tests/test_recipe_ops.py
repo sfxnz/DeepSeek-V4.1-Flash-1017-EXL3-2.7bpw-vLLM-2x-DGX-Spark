@@ -74,9 +74,9 @@ def _load_tool(rel: str, name: str):
 HUB_MODEL = "sfxnz/DeepSeek-V4.1-Flash-1017-EXL3"
 HUB_REV = "2.7bpw-mcg-hq"
 SERVED_NAME = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
-IMAGE_TAG = "dsv41-flash-exl3-sm121:e21-perf6"
-PROMOTED_BOOT = "results/2026-12-02-1017-perf6/boot.sh"  # perf6 defaults; earlier results/ stay as history
-RELEASE_KV_CACHE_MEMORY = "6442450944"  # 6.0 GiB (2.28M KV tokens, 4x256K soak verified)
+IMAGE_TAG = "dsv41-flash-exl3-sm121:e22-perf7"
+PROMOTED_BOOT = "results/2026-12-03-1017-perf7/boot.sh"  # perf7 defaults; earlier results/ stay as history
+RELEASE_KV_CACHE_MEMORY = "8589934592"  # 8.0 GiB (3.04M KV tokens, 4x256K soak verified)
 HUB_DIRNAME = "models--sfxnz--DeepSeek-V4.1-Flash-1017-EXL3"
 HUB_PACK_URL = "https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3"
 DEFAULTS_BEGIN = (
@@ -259,7 +259,13 @@ class EnvForwardingTests(unittest.TestCase):
         self.assertNotIn("HF_TOKEN", head)
         (_, head_args), (_, worker_args) = image_and_args(res["head"]), image_and_args(res["worker"])
         self.assertIn("--headless", worker_args)
-        self.assertEqual(head_args[head_args.index("--max-model-len") :], worker_args[worker_args.index("--max-model-len") :])
+        head_tail = list(head_args[head_args.index("--max-model-len") :])
+        worker_tail = list(worker_args[worker_args.index("--max-model-len") :])
+        # Headless worker sets --mm-processor-cache-gb 0 to reclaim unused processor RAM; all other serve args match.
+        self.assertEqual(head_tail[head_tail.index("--mm-processor-cache-gb") + 1], "0.25")
+        self.assertEqual(worker_tail[worker_tail.index("--mm-processor-cache-gb") + 1], "0")
+        worker_tail[worker_tail.index("--mm-processor-cache-gb") + 1] = "0.25"
+        self.assertEqual(head_tail, worker_tail)
 
     def test_patch_strict_is_forwarded_to_both_ranks(self) -> None:
         container_env, dry_run, _ = _harness()
@@ -283,7 +289,10 @@ class EnvForwardingTests(unittest.TestCase):
                 EXTRA_ARGS=extra,
             )
         self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
-        self.assertIn(["-q", "-r", patch_dir, "dryrun-no-such-host:.cache/dsv41-patch"], res["scp"])
+        self.assertTrue(
+            any(cmd[-4:] == ["-q", "-r", patch_dir, "dryrun-no-such-host:.cache/dsv41-patch"] for cmd in res["scp"]),
+            res["scp"],
+        )
         for role in ("head", "worker"):
             env = container_env(res[role])
             self.assertEqual(env["DSV41_ENGRAM_GATHER_V2_MAX_ROWS"], "256", role)
@@ -401,6 +410,11 @@ ENGAGED_LOG = "\n".join(
         # perf5 defaults: split NCCL graph/eager communicators + Blackwell MXFP4 DSpark MoE GEMV
         "(Worker_TP0 pid=1) dsv41: nccl eager twin engaged (graph maxCTAs=4)",
         "(Worker_TP0 pid=1) dsv41: dspark mxfp4 moe gemv armed (verify=1)",
+        # perf7 Wave 1/2 startup + UMA + decode defaults
+        "(Worker_TP0 pid=1) dsv41: fast weight load armed (O(1) dispatch, async mcg/copy, lazy inners + strided ptrs)",
+        "dsv41: boot self-test cache: miss (full self-tests armed) sig=0123456789abcdef",
+        "(Worker_TP0 pid=1) dsv41: dspark block2 worker armed (tau_b1=0.80, tau_b2_tok=0.00)",
+        "(Worker_TP0 pid=1) dsv41: vision rank0-only: rank 0 owns full Vision+Aligner (local encode + RoCE broadcast)",
     ]
 )
 # The API gateway container's startup (gateway/dsv41_gateway.py LOG_ENGAGED, then uvicorn).
@@ -561,8 +575,16 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(_docker(res, "worker", "rm"), [], "strict audit reports; ./stop.sh tears down")
         clean = dict(
             AUDIT="strict",
-            STUB_LOGS_HEAD=ENGAGED_LOG,
-            STUB_LOGS_WORKER=ENGAGED_LOG + "\n" + "Launching vLLM headless multiproc executor",
+            STUB_LOGS_HEAD=(
+                ENGAGED_LOG
+                + "\ndsv41: fast kv planner armed (memoized per-spec & split-plan memory search)"
+                + "\ndsv41: startup zygote engaged (forkserver preloaded 6 CUDA-clean modules, 0 nvidia fds)"
+            ),
+            STUB_LOGS_WORKER=(
+                ENGAGED_LOG
+                + "\nLaunching vLLM headless multiproc executor"
+                + "\ndsv41: headless in-process worker: armed in pid=1 rank=1 (no child spawn, reclaims ~1.12 GiB PSS)"
+            ),
         )
         res = dry_run(**clean, STUB_LOGS_GATEWAY=GATEWAY_LOG)
         self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
@@ -893,8 +915,8 @@ class RecipeOpsTests(unittest.TestCase):
         for name in ("SNAPSHOT_SHA", "HF_CACHE", "MODEL", "QUANTIZATION", "EXTRA_ARGS", "COMPILATION_CONFIG"):
             self.assertIn(name, config)
         self.assertIn('worker_env="ROLE=worker ORCHESTRATE=0 DSV41_PATCH_DIR=\\$HOME/$WORKER_PATCH_DIR"', run)
-        self.assertIn('ssh "$WORKER_HOST" "$worker_env bash /tmp/dsv41-exl3-run.sh"', run)
-        self.assertIn('scp -q -r "$PATCH_DIR" "${WORKER_HOST}:$WORKER_PATCH_DIR"', run)
+        self.assertIn('worker_ssh "$worker_env SKIP_LOCAL_PREFLIGHT=1 bash /tmp/dsv41-exl3-run.sh"', run)
+        self.assertIn('scp "${SSH_MUX_OPTS[@]}" -q -r "$PATCH_DIR" "${WORKER_HOST}:$WORKER_PATCH_DIR"', run)
         self.assertNotIn("/tmp/dsv41-patch", run)
         self.assertNotIn('scp -q -r "$SCRIPT_DIR/docker/patch"', run)
         self.assertIn("/opt/dsv41-patch:ro", run)
@@ -1010,30 +1032,30 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertEqual(k, "5")  # uniform k=5 default (NUM_SPECULATIVE_TOKENS_PER_BATCH=0)
         self.assertEqual(_recipe()["serve"]["env"]["NUM_SPECULATIVE_TOKENS_PER_BATCH"], "0")
         self.assertIn("spec_tokens=5", proc.stdout)
-        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24,32]', proc.stdout)
+        self.assertIn('"cudagraph_capture_sizes":[1,5,6,10,12,15,18,20,24]', proc.stdout)
         self.assertIn("seqs=4", proc.stdout)
         self.assertIn("eager=0", proc.stdout)
         self.assertIn("lm_only=0", proc.stdout)
         self.assertNotIn("--language-model-only", proc.stdout)
 
     def test_validate_only_refuses_max_num_seqs(self) -> None:
-        for seqs in ("5", "8"):
-            proc = _run_sh(MAX_NUM_SEQS=seqs, NUM_SPECULATIVE_TOKENS_PER_BATCH="0")
-            self.assertNotEqual(proc.returncode, 0, seqs)
-            self.assertIn("exceeds 4", proc.stderr)
-            self.assertIn("FORCE_UNSAFE_CTX=1 overrides", proc.stderr)
-        for seqs in ("1", "4"):
+        # Sec 9 (No Arbitrary Limits): positive integer MAX_NUM_SEQS > 4 is allowed; non-positive/invalid fails.
+        for bad in ("0", "-1", "abc"):
+            proc = _run_sh(MAX_NUM_SEQS=bad, NUM_SPECULATIVE_TOKENS_PER_BATCH="0")
+            self.assertNotEqual(proc.returncode, 0, bad)
+        for seqs in ("1", "4", "5", "8"):
             self.assertEqual(_run_sh(MAX_NUM_SEQS=seqs, NUM_SPECULATIVE_TOKENS_PER_BATCH="0").returncode, 0, seqs)
         self.assertEqual(_run_sh(MAX_NUM_SEQS="4").returncode, 0)
-        self.assertEqual(
-            _run_sh(MAX_NUM_SEQS="8", FORCE_UNSAFE_CTX="1", NUM_SPECULATIVE_TOKENS_PER_BATCH="0").returncode, 0)
 
     def test_validate_only_refuses_spec_tokens_above_block(self) -> None:
-        for k in ("10", "6", "0", "3.5"):
+        # Sec 9 (No Arbitrary Limits): k >= 1 is allowed (enabling Block-2/SAM > 5); 0 and non-integers fail.
+        for bad in ("0", "-2", "3.5"):
+            proc = _run_sh(SPEC="dspark", NUM_SPECULATIVE_TOKENS=bad, NUM_SPECULATIVE_TOKENS_PER_BATCH="0")
+            self.assertNotEqual(proc.returncode, 0, bad)
+        for k in ("6", "10"):
             proc = _run_sh(SPEC="dspark", NUM_SPECULATIVE_TOKENS=k, NUM_SPECULATIVE_TOKENS_PER_BATCH="0")
-            self.assertNotEqual(proc.returncode, 0, k)
-            self.assertIn("integer 1..5", proc.stderr)
-            self.assertIn("E6", proc.stderr)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(f"spec_tokens={k}", proc.stdout)
 
     def test_validate_only_spec_tokens_in_block_pass(self) -> None:
         for k in ("1", "3", "5"):
@@ -1043,21 +1065,21 @@ class RecipeOpsTests(unittest.TestCase):
 
     def test_validate_only_capture_sizes_follow_k_and_seqs(self) -> None:
         cases = {
-            ("3", "4"): "[1,3,4,6,8,9,12,16,32]",
-            ("3", "2"): "[1,3,4,6,8,32]",
-            ("5", "2"): "[1,5,6,10,12,32]",
-            ("2", "2"): "[1,2,3,4,6,32]",
-            ("3", "1"): "[1,3,4,32]",
+            ("3", "4"): "[1,3,4,6,8,9,12,16]",
+            ("3", "2"): "[1,3,4,6,8]",
+            ("5", "2"): "[1,5,6,10,12]",
+            ("2", "2"): "[1,2,3,4,6]",
+            ("3", "1"): "[1,3,4]",
         }
         for (k, seqs), sizes in cases.items():
             proc = _run_sh(NUM_SPECULATIVE_TOKENS=k, MAX_NUM_SEQS=seqs, NUM_SPECULATIVE_TOKENS_PER_BATCH="0")
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn(f'"cudagraph_capture_sizes":{sizes}', proc.stdout, (k, seqs))
-        # Turning off DSV41_SHORT_PROMPT_GRAPH_SIZE removes the T=32 short-prompt graph.
+        # Turning on DSV41_SHORT_PROMPT_GRAPH_SIZE=32 adds the optional T=32 short-prompt graph.
         proc = _run_sh(NUM_SPECULATIVE_TOKENS="3", MAX_NUM_SEQS="4", NUM_SPECULATIVE_TOKENS_PER_BATCH="0",
-                       DSV41_SHORT_PROMPT_GRAPH_SIZE="0")
+                       DSV41_SHORT_PROMPT_GRAPH_SIZE="32")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn('"cudagraph_capture_sizes":[1,3,4,6,8,9,12,16]', proc.stdout)
+        self.assertIn('"cudagraph_capture_sizes":[1,3,4,6,8,9,12,16,32]', proc.stdout)
         explicit = '{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[1,2]}'
         proc = _run_sh(COMPILATION_CONFIG=explicit)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1275,7 +1297,8 @@ class RecipeOpsTests(unittest.TestCase):
         self.assertEqual(res["returncode"], 0, res["stdout"] + res["stderr"])
         for role in ("head", "worker"):
             _, args = image_and_args(res[role])
-            self.assertEqual(args[args.index("--mm-processor-cache-gb") + 1], "0.25", role)
+            want_mm_cache = "0.25" if role == "head" else "0"
+            self.assertEqual(args[args.index("--mm-processor-cache-gb") + 1], want_mm_cache, role)
             self.assertEqual(args[args.index("--prefix-cache-retention-interval") + 1], "4096", role)
             env = container_env(res[role])
             self.assertEqual(env["DSV41_KV_PACKED_GROUPS"], "1", role)
@@ -1283,7 +1306,8 @@ class RecipeOpsTests(unittest.TestCase):
         res = dry_run(MM_PROCESSOR_CACHE_GB="2", PREFIX_CACHE_RETENTION_INTERVAL="8192")
         for role in ("head", "worker"):
             _, args = image_and_args(res[role])
-            self.assertEqual(args[args.index("--mm-processor-cache-gb") + 1], "2", role)
+            want_mm_cache = "2" if role == "head" else "0"
+            self.assertEqual(args[args.index("--mm-processor-cache-gb") + 1], want_mm_cache, role)
             self.assertEqual(args[args.index("--prefix-cache-retention-interval") + 1], "8192", role)
         # An empty value keeps the default (generated block); 0 is vLLM's own default policy.
         res = dry_run(LANGUAGE_MODEL_ONLY="1", PREFIX_CACHE_RETENTION_INTERVAL="0")

@@ -58,7 +58,8 @@ RUN TORCH_CUDA_ARCH_LIST=12.1a MAX_JOBS=4 python3 /opt/dsv41-patch/moe_prefill_t
  && python3 -c "import sys, torch; sys.path.insert(0, '/opt/dsv41-patch'); import moe_prefill_tc as m; tag = m.source_tag(); mod = m._load_prebuilt(tag); assert mod is not None and int(mod.ABI) == 1 and hasattr(mod, 'moe_prefill_tc') and hasattr(mod, 'moe_prefill_tc_fp8'), tag; print('moe_prefill_tc prebuilt ok', tag)" \
  && find /opt/dsv41-moe-prefill-tc -name '*.o' -delete
 
-# Prebuild dense_gemv, dspark_mxfp4_moe, engram_native (O_DIRECT + Linux AIO), mhc_det cubin, and mhc_prefill cubin.
+# Prebuild dense_gemv, dspark_mxfp4_moe, engram_native (O_DIRECT + Linux AIO), direct_loader C++17,
+# mla_prefill_fused_f8, mhc_det + dspark_fused_markov cubins, and mhc_prefill cubin.
 RUN TORCH_CUDA_ARCH_LIST=12.1a MAX_JOBS=4 python3 /opt/dsv41-patch/dense_gemv.py \
       --prebuild /opt/dsv41-dense-gemv --arch 121a \
  && find /opt/dsv41-dense-gemv -name '*.o' -delete \
@@ -66,7 +67,12 @@ RUN TORCH_CUDA_ARCH_LIST=12.1a MAX_JOBS=4 python3 /opt/dsv41-patch/dense_gemv.py
       prebuild /opt/dsv41-dspark-mxfp4-moe \
  && find /opt/dsv41-dspark-mxfp4-moe -name '*.o' -delete \
  && python3 /opt/dsv41-patch/engram_native_stage.py --prebuild /opt/dsv41-engram-native \
+ && python3 /opt/dsv41-patch/startup_fast_load.py --prebuild /opt/dsv41-direct-loader \
+ && TORCH_CUDA_ARCH_LIST=12.1a MAX_JOBS=4 python3 /opt/dsv41-patch/mla_prefill_fused_f8.py \
+      --prebuild /opt/dsv41-mla-fused-f8 --arch 121a \
+ && find /opt/dsv41-mla-fused-f8 -name '*.o' -delete \
  && python3 /opt/dsv41-patch/mhc_det_rt.py --prebuild /opt/dsv41-mhc-det --arch sm_121a --src /opt/dsv41-patch/mhc_det.cu \
+ && python3 /opt/dsv41-patch/mhc_det_rt.py --prebuild /opt/dsv41-mhc-det --arch sm_121a --src /opt/dsv41-patch/dspark_fused_markov.cu \
  && python3 -c "import sys; sys.path.insert(0, '/opt/dsv41-patch'); from pathlib import Path; import mhc_prefill as m; m.prebuild_cubin(Path('/opt/dsv41-mhc-prefill'), 'sm_121a')"
 
 ENV VLLM_PLUGINS=vllm_exl3
@@ -86,7 +92,7 @@ RUN python3 /opt/dsv41-patch/widen_b12x_smalls.py /usr/local/lib/python3.12/dist
 # flashinfer cute-dsl path at equal acceptance (2026-09-19 A/B, two 5-run
 # batches per image). Revisit only with a proper kernel-level A/B.
 # run.sh warns when IMAGE lacks this label (e.g. a stale local :latest).
-LABEL dsv41.recipe.patches="shapes,mrow,cfg1,codebook,fshift,srcsort,coop,dataflow,kbits,rows32,b12x_smalls,fix_o_proj_woa_fp8,woa_prepack,moe_prefill_tc_fp8,dense_gemv_prebuilt,engram_native_aio_t24,mhc_det_t32,mhc_prefill_mega,engram_eager_safe,odirect_coload,lazy_sitecustomize,dualrail_nccl_split,dspark_mxfp4_moe,dspark_per_batch_draft,dspark_tau_matrix,engram_async_c0,engram_tokmap_cache,apiserver_prewarm,post_load_trim"
+LABEL dsv41.recipe.patches="shapes,mrow,cfg1,codebook,fshift,srcsort,coop,dataflow,kbits,rows32,b12x_smalls,fix_o_proj_woa_fp8,woa_prepack,moe_prefill_tc_fp8,dense_gemv_prebuilt,engram_native_aio_t24,mhc_det_t32,mhc_prefill_mega,engram_eager_safe,odirect_coload,lazy_sitecustomize,dualrail_nccl_split,dspark_mxfp4_moe,dspark_per_batch_draft,dspark_tau_matrix,engram_async_c0,engram_tokmap_cache,apiserver_prewarm,post_load_trim,perf7_w1,perf7_w2,startup_fast_load,startup_kv_planner_fast,startup_boot_cache,startup_zygote,direct_loader_cpp,uma_headless_exec,vision_rank0_only,vision_lazy_load,nvme_kv_odirect,dense_gemv_m32,dspark_fast_draft,dspark_markov_splitk,dspark_block2,mhc_det_post_li,sam_draft_ext,prefill_mxfp8_cudnn,prefill_mxfp8_prewarm,mla_prefill_fused_f8,engram_wkv_collapse,prefill_dspark_slice,moe_prefill_fuse_shared,ttft_early_token0"
 # Build provenance (docker build --build-arg DSV41_GIT_REV=$(git rev-parse HEAD)
 #   --build-arg DSV41_TREE_DIFF=$(git diff HEAD --binary -- docker | sha256sum | cut -c1-64)).
 ARG DSV41_GIT_REV=unknown

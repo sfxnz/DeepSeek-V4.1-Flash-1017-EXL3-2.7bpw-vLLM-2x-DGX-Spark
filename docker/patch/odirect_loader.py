@@ -306,9 +306,20 @@ def iter_shard_odirect(
             raise _ODirectUnsupported(f"O_DIRECT pread failed: {exc}") from exc
 
         next_fut = None
+        is_pinned = bool(bufs) and isinstance(bufs[0], torch.Tensor)
+        use_cuda_sync = is_pinned and bool(torch.cuda.is_available())
+        if use_cuda_sync:
+            default_stream = torch.cuda.current_stream()
+            slot_evts = [torch.cuda.Event(), torch.cuda.Event()]
+            slot_busy = [False, False]
+        else:
+            default_stream = None
+            slot_evts = None
+            slot_busy = None
         try:
             for idx, (w_start, w_end, c_ents) in enumerate(chunks):
                 slot = idx & 1
+                next_slot = (idx + 1) & 1
                 if idx > 0:
                     assert next_fut is not None
                     res = next_fut.result()
@@ -320,7 +331,10 @@ def iter_shard_odirect(
                     if _is_big(wn_start, wn_end):
                         next_fut = pool.submit(_read_big, wn_start, wn_end)
                     else:
-                        next_fut = pool.submit(_read_chunk, (idx + 1) & 1, wn_start, wn_end)
+                        if use_cuda_sync and slot_busy[next_slot]:
+                            slot_evts[next_slot].synchronize()
+                            slot_busy[next_slot] = False
+                        next_fut = pool.submit(_read_chunk, next_slot, wn_start, wn_end)
 
                 is_big_cur = _is_big(w_start, w_end)
                 buf = cur_big if is_big_cur else bufs[slot]
@@ -342,17 +356,27 @@ def iter_shard_odirect(
                             del t
                 finally:
                     if is_big_cur and cur_big is not None:
+                        if use_cuda_sync:
+                            default_stream.synchronize()
                         try:
                             cur_big.close()
                         except BufferError:
                             pass
                         cur_big = None
+                    elif not is_big_cur and use_cuda_sync:
+                        slot_evts[slot].record(default_stream)
+                        slot_busy[slot] = True
         finally:
             if next_fut is not None:
                 try:
                     res = next_fut.result()
                     if isinstance(res, mmap.mmap):
                         res.close()
+                except Exception:
+                    pass
+            if use_cuda_sync:
+                try:
+                    default_stream.synchronize()
                 except Exception:
                     pass
             if cur_big is not None:
@@ -446,6 +470,15 @@ def _yield_chunk_from_u8(
 ):
     """Yield tensor views directly from a uint8 CPU pinned or CUDA buffer (zero intermediate copy)."""
     import torch
+
+    try:
+        import startup_fast_load as _sfl
+
+        scatter = _sfl.get_active_direct_scatter()
+        if scatter is not None and scatter.active:
+            c_ents = scatter.scatter_chunk(u8_buf, data_base, w_start, c_ents, dtype_map)
+    except Exception:
+        pass
 
     is_cuda = u8_buf.is_cuda
     for name, dt_str, shape, start, end in c_ents:
@@ -644,9 +677,25 @@ def _try_setup_coload(
     except Exception:
         return None
 
+    vision_r0_only = False
+    _is_pure_vision = None
+    try:
+        import vision_rank0_only as _vr0
+
+        if _vr0.enabled():
+            vision_r0_only = True
+            _is_pure_vision = _vr0.is_pure_vision_shard
+    except Exception:
+        pass
+
     eligible: list[dict] = []
     local_files: list[str] = []
     for st_file in sorted_files:
+        # Route pure-vision shards symmetrically to local_files on BOTH ranks so _coload_agree
+        # matches and rank > 0 skips reading them via vision_rank0_only.should_skip_local_shard().
+        if vision_r0_only and _is_pure_vision is not None and _is_pure_vision(st_file):
+            local_files.append(st_file)
+            continue
         meta = _plan_coload_shard(
             st_file,
             engram_disk=engram_disk,
@@ -836,6 +885,17 @@ def install() -> str:
                     disable=not wu_mod.enable_tqdm(use_tqdm_on_load),
                     bar_format=wu_mod._BAR_FORMAT,
                 ):
+                    try:
+                        import vision_rank0_only as _vr0
+
+                        if _vr0.should_skip_local_shard(st_file):
+                            print(
+                                f"dsv41: odirect skipped local pure-vision shard ({os.path.basename(st_file)})",
+                                flush=True,
+                            )
+                            continue
+                    except Exception:
+                        pass
                     try:
                         yield from iter_shard_odirect(
                             st_file,

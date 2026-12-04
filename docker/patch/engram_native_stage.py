@@ -53,6 +53,7 @@ LOG_ENGAGED = "dsv41: engram native stage self-check bit-exact"
 LOG_DISARMED = "dsv41: engram native stage DISABLED ->"
 
 ENV_ON = "DSV41_ENGRAM_NATIVE_STAGE"
+ENV_SHORT_DIRECT = "DSV41_ENGRAM_NATIVE_SHORT_DIRECT"
 SRC = Path(__file__).with_name("engram_native.c")
 PREBUILT_DIR = Path("/opt/dsv41-engram-native")
 CACHE_DIR = Path("/tmp/dsv41-native")  # container-local fallback; prefers PREBUILT_DIR or DSV41_JIT_CACHE_DIR
@@ -60,6 +61,10 @@ ABI_VERSION = 1
 NSTATS = 5  # rows, owned, miss, syscalls, nowait (engram_native.c)
 DEFAULT_MAX_TOKENS = 64
 DEFAULT_VERIFY = 8
+SHORT_PREFILL_MIN_QLEN = 8  # per-request scheduled tokens >= 8 -> cold short prefill (warm decode is <= 6)
+PARALLEL_MIN_TOKENS = 8     # parallelize across tables for n >= 8 (fixes ptoks=14..15 single-thread cliff)
+SHORT_AIO_QD = 64
+SHORT_AIO_SLOT_BYTES = 8192
 STOCK_STAGE_PARAMS = ("self", "input_ids", "positions", "query_start_loc", "lookback_token_ids", "num_tokens")
 # Methods the engram_cpu_hash / engram_defer texts add to EngramDiskStager.
 REWRITE_METHODS = ("_ch_try_stage", "_defer_try_stage")
@@ -72,6 +77,39 @@ _EARLY_HOOK = [None]  # engram_early_hash.EarlyHash when DSV41_ENGRAM_EARLY_HASH
 def enabled(env=None) -> bool:
     env = os.environ if env is None else env
     return env.get("DSV41_ENGRAM_NATIVE_STAGE", "0") == "1"
+
+
+def short_direct_enabled(env=None) -> bool:
+    """DSV41_ENGRAM_NATIVE_SHORT_DIRECT=1: persistent 512 B O_DIRECT AIO for cold short prefill."""
+    env = os.environ if env is None else env
+    raw = env.get(ENV_SHORT_DIRECT, "")
+    if raw == "":
+        return True
+    return raw == "1"
+
+
+def is_cold_short_prefill(stager, n: int) -> bool:
+    """Pure CPU check (zero GPU sync): True when batch has a prefill request with >= 8 tokens.
+
+    Warm C1/C4 decode steps have per-request scheduled tokens <= 6 (staying on RWF_NOWAIT
+    page-cache fast path: 0.05/0.18 ms); short cold prompts (14-32 tokens) use persistent
+    512 B O_DIRECT AIO (0.81-1.41 ms, 5.6x less NVMe I/O, 0 B page-cache bloat).
+    """
+    if n < SHORT_PREFILL_MIN_QLEN:
+        return False
+    cur = getattr(stager, "_early_cur", None)
+    if cur is None:
+        return False
+    qsl = getattr(cur, "query_start_loc_np", None)
+    num_reqs = int(getattr(cur, "num_reqs", 0) or 0)
+    if qsl is None or num_reqs <= 0 or len(qsl) <= num_reqs:
+        return False
+    max_qlen = 0
+    for r in range(num_reqs):
+        ql = int(qsl[r + 1]) - int(qsl[r])
+        if ql > max_qlen:
+            max_qlen = ql
+    return max_qlen >= SHORT_PREFILL_MIN_QLEN
 
 
 def max_tokens(env=None) -> int:
@@ -247,6 +285,69 @@ class _NativeStager:
             import engram_native_poll
 
             self.poll = engram_native_poll.attach(self)
+        # Persistent per-table O_DIRECT fds + aio_context_t (created once to avoid 24 ms io_destroy RCU stall).
+        self._dio_ready = False
+        self._dio_align = 0
+        self._dio_fds: dict[int, int] = {}
+        self._dio_aios: list[int] = []
+        if short_direct_enabled():
+            self._init_short_direct()
+
+    def _init_short_direct(self) -> None:
+        """Open persistent O_DIRECT fds + persistent per-table AIO contexts; fall back silently if unsupported."""
+        if not hasattr(os, "O_DIRECT"):
+            return
+        opened: dict[int, int] = {}
+        aios: list[int] = []
+        align = 0
+        try:
+            for t in self.tables:
+                for src_fd in (t[0], t[2]):
+                    if src_fd in opened:
+                        continue
+                    path = os.readlink(f"/proc/self/fd/{src_fd}")
+                    dfd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+                    opened[src_fd] = dfd
+                    a = int(self.lib.eng_dio_align(dfd))
+                    if a <= 0:
+                        raise OSError(f"O_DIRECT probe unsupported on {path}")
+                    align = max(align, a)
+            for _ in self.tables:
+                ctx = self.lib.eng_aio_create(SHORT_AIO_QD, SHORT_AIO_SLOT_BYTES)
+                if not ctx:
+                    raise OSError("eng_aio_create failed")
+                aios.append(ctx)
+            self._dio_fds = opened
+            self._dio_aios = aios
+            self._dio_align = align
+            self._dio_ready = True
+            import atexit
+
+            atexit.register(self._close_short_direct)
+        except Exception:  # noqa: BLE001 - tmpfs/unsupported FS falls back cleanly to buffered path
+            for ctx in aios:
+                self.lib.eng_aio_destroy(ctx)
+            for dfd in opened.values():
+                try:
+                    os.close(dfd)
+                except OSError:
+                    pass
+            self._dio_ready = False
+
+    def _close_short_direct(self) -> None:
+        self._dio_ready = False
+        for ctx in self._dio_aios:
+            try:
+                self.lib.eng_aio_destroy(ctx)
+            except Exception:  # noqa: BLE001
+                pass
+        self._dio_aios = []
+        for dfd in self._dio_fds.values():
+            try:
+                os.close(dfd)
+            except OSError:
+                pass
+        self._dio_fds = {}
 
     def _gather_poll(self, stager, n: int):
         """engram_native_poll stats, or None after disarming it (this step goes per table)."""
@@ -265,34 +366,65 @@ class _NativeStager:
         base = stager.hash_host.data_ptr()
         stride = self.nl * self.heads_valid
         rows = misses = calls = 0
-        polled = self._gather_poll(stager, n) if self.poll is not None else None
+        use_direct = (
+            getattr(self, "_dio_ready", False)
+            and _STATE["verify_left"] == 0
+            and is_cold_short_prefill(stager, n)
+        )
+        polled = (
+            self._gather_poll(stager, n)
+            if (self.poll is not None and not use_direct)
+            else None
+        )
         if polled is not None:
             rows, misses, calls = polled[0], polled[2], polled[3]
-        elif getattr(self, "pool", None) is not None and n >= 16:
-            # Cold short prompts (n=16..32, 200-384 rows/table): run all tables concurrently off the GIL.
+        elif use_direct or (getattr(self, "pool", None) is not None and n >= PARALLEL_MIN_TOKENS):
+            # Cold short prompts (n=8..32): run all tables concurrently off the GIL.
+            # Cold short prefill uses persistent 512 B O_DIRECT AIO (5.6x less NVMe I/O, 0 B page cache);
+            # warm C4 decode keeps RWF_NOWAIT page-cache fast path untouched.
             def _do_one(idx: int):
                 w_fd, w_off, s_fd, s_off, dim, sb, v0, v1, layer, buf = self.tables[idx]
                 st = self.stats_list[idx]
-                rc = self.lib.eng_gather_bf16(
-                    w_fd, w_off, s_fd, s_off, dim, sb, v0, v1,
-                    base + layer * self.heads_valid * 4, stride, n, self.heads_valid,
-                    self.local_heads, self.lut.data_ptr(), buf.data_ptr(),
-                    self.sw_list[idx].data_ptr(), self.ss_list[idx].data_ptr(), 1, st,
-                )
-                if rc:
-                    raise OSError(-rc, f"eng_gather_bf16 layer {layer}: {os.strerror(-rc)}")
+                if use_direct:
+                    rc = self.lib.eng_gather_bf16_aio(
+                        self._dio_aios[idx], self._dio_align,
+                        self._dio_fds[w_fd], w_off, self._dio_fds[s_fd], s_off,
+                        dim, sb, v0, v1,
+                        base + layer * self.heads_valid * 4, stride, n, self.heads_valid,
+                        self.local_heads, self.lut.data_ptr(), buf.data_ptr(),
+                        self.sw_list[idx].data_ptr(), self.ss_list[idx].data_ptr(), st,
+                    )
+                    if rc:
+                        raise OSError(-rc, f"eng_gather_bf16_aio layer {layer}: {os.strerror(-rc)}")
+                else:
+                    rc = self.lib.eng_gather_bf16(
+                        w_fd, w_off, s_fd, s_off, dim, sb, v0, v1,
+                        base + layer * self.heads_valid * 4, stride, n, self.heads_valid,
+                        self.local_heads, self.lut.data_ptr(), buf.data_ptr(),
+                        self.sw_list[idx].data_ptr(), self.ss_list[idx].data_ptr(), 1, st,
+                    )
+                    if rc:
+                        raise OSError(-rc, f"eng_gather_bf16 layer {layer}: {os.strerror(-rc)}")
                 return st[0], st[2], st[3]
 
-            futs = [self.pool.submit(_do_one, i) for i in range(1, len(self.tables))]
-            r0, m0, c0 = _do_one(0)
-            rows += r0
-            misses += m0
-            calls += c0
-            for f in futs:
-                ri, mi, ci = f.result()
-                rows += ri
-                misses += mi
-                calls += ci
+            pool = getattr(self, "pool", None)
+            if pool is not None and len(self.tables) > 1:
+                futs = [pool.submit(_do_one, i) for i in range(1, len(self.tables))]
+                r0, m0, c0 = _do_one(0)
+                rows += r0
+                misses += m0
+                calls += c0
+                for f in futs:
+                    ri, mi, ci = f.result()
+                    rows += ri
+                    misses += mi
+                    calls += ci
+            else:
+                for i in range(len(self.tables)):
+                    ri, mi, ci = _do_one(i)
+                    rows += ri
+                    misses += mi
+                    calls += ci
         else:
             for w_fd, w_off, s_fd, s_off, dim, sb, v0, v1, layer, buf in self.tables:
                 rc = self.lib.eng_gather_bf16(

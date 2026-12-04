@@ -87,12 +87,36 @@ PATCHES = {
     "prefix_end_fallback.py": {"DSV41_PREFIX_END_FALLBACK": "1"},
     "prefix_reply_retain.py": {"DSV41_PREFIX_REPLY_RETAIN": "1"},
     "sched_prefill_cap.py": {"DSV41_SCHED_PREFILL_CAP": "2048"},  # every process; other caps: disarm markers only
+    "startup_fast_load.py": {"DSV41_FAST_LOAD": "1"},
+    "startup_kv_planner_fast.py": {"DSV41_FAST_KV_PLANNER": "1"},
+    "startup_boot_cache.py": {"DSV41_BOOT_SELFTEST_CACHE": "1"},
+    "startup_zygote.py": {"DSV41_STARTUP_ZYGOTE": "1"},
+    "uma_headless_exec.py": {"DSV41_HEADLESS_INPROC": "1"},
+    "vision_rank0_only.py": {
+        "DSV41_VISION_RANK0_ONLY": "1",
+        "LANGUAGE_MODEL_ONLY": "0",
+        "MM_ENCODER_TP_MODE": "data",
+    },
+    "nvme_kv_odirect_connector.py": None,  # disarm markers only (opt-in NVMe KV offload)
+    "prefill_mxfp8_cudnn.py": None,  # disarm markers only (engages on prefill calls)
+    "mla_prefill_fused_f8.py": None,  # disarm markers only (engages on prefill >= 512)
+    "prefill_dspark_slice.py": None,  # disarm markers only (engages on prefill calls)
+    "ttft_early_token0.py": None,  # disarm markers only (engages on first-token requests)
+    "dspark_fast_draft.py": None,  # disarm markers only (engages on first eager draft)
+    "dspark_block2.py": {"DSV41_DSPARK_BLOCK2": "1"},
+    "sam_draft_ext.py": None,  # disarm markers only (opt-in SAM extension)
 }
-# Scheduler-only patches run inside EngineCore (head only; headless worker has no scheduler).
+# Scheduler/EngineCore-only patches run on head only (headless worker has no EngineCore).
 HEAD_ONLY_PATCHES = frozenset({
     "prefix_end_fallback.py",
     "prefix_reply_retain.py",
     "sched_prefill_cap.py",
+    "startup_kv_planner_fast.py",
+    "startup_zygote.py",
+})
+# Headless worker-only patches run on worker only (head runs full EngineCore + API server).
+WORKER_ONLY_PATCHES = frozenset({
+    "uma_headless_exec.py",
 })
 # K coverage of the p2b dataflow lever (see the module docstring).
 DATAFLOW_GATE = {"DSV41_P2B_COOP": "2"}
@@ -220,6 +244,8 @@ def audit(logs: dict[str, str], env, pack_config: dict | None = None) -> list[st
             continue
         for label, marker in expected:
             if rank == "worker" and label in HEAD_ONLY_PATCHES:
+                continue
+            if rank == "head" and label in WORKER_ONLY_PATCHES:
                 continue
             if marker not in text:
                 problems.append(f"{rank}: missing {marker!r} ({label})")

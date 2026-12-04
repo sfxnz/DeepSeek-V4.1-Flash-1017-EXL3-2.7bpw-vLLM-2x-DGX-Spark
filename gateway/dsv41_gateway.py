@@ -338,10 +338,34 @@ class Gateway:
             raise ApiError(status, body)
         raise Fallback(reason or f"API {status}: {error_kind(body['error']['message'])}")
 
+    @staticmethod
+    def _is_short_convert_body(body: dict, max_chars: int = 2048) -> bool:
+        """True for small text-only payloads where inline convert avoids asyncio.to_thread jitter (~0.04 ms)."""
+        total = 0
+        stack = [body]
+        while stack:
+            v = stack.pop()
+            if isinstance(v, str):
+                total += len(v)
+                if total > max_chars:
+                    return False
+            elif isinstance(v, dict):
+                if len(v) > 32:
+                    return False
+                stack.extend(v.values())
+            elif isinstance(v, list):
+                if len(v) > 32:
+                    return False
+                stack.extend(v)
+        return True
+
     async def prepare(self, protocol: str, body: dict) -> Prepared:
-        """One request, ready for vLLM. Raises Fallback or ApiError. Conversion and encoding run in the
-        default executor, image work on IMAGE_EXECUTOR."""
-        cr, model, rendered, ids = await asyncio.to_thread(self.convert, protocol, body)
+        """One request, ready for vLLM. Raises Fallback or ApiError. Short text requests convert inline
+        (~0.04 ms) to avoid thread-pool wakeup jitter on short TTFT; larger bodies use the default executor."""
+        if self._is_short_convert_body(body):
+            cr, model, rendered, ids = self.convert(protocol, body)
+        else:
+            cr, model, rendered, ids = await asyncio.to_thread(self.convert, protocol, body)
         n_images = len(rendered.image_sources)
         adjust, parts = 0, None
         if n_images:

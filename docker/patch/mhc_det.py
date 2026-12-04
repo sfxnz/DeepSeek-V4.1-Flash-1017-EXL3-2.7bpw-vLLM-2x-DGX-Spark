@@ -104,6 +104,7 @@ class DetKernels:
             self.src = fh.read()
         self.mod = Module(self.src, "mhc_det.cu", opts=opts)
         self._post = self.mod.function("mhc_det_post")
+        self._post_norm_li = self.mod.function("mhc_det_post_norm_li")
         self._norm = self.mod.function("mhc_det_norm")  # the split entries resolve on first use
         self._gemm = {big: self.mod.function(f"mhc_det_gemm_t{16 if big else 8}") for big in (False, True)}
         self._gemm24 = self.mod.function("mhc_det_gemm_t24")
@@ -169,6 +170,24 @@ class DetKernels:
         )
 
 
+    def post_norm_li(self, x, residual, post_mix, comb_mix, out_resid, pre_mix, norm_weight,
+                     layer_input, norm_eps, pdl: bool = True) -> None:
+        """Fused bitwise mhc_det_post + mhc_det_norm_li (1 launch per token, 256 threads)."""
+        t, hc, h = residual.shape
+        if hc != 4 or h != NORM_H or not 1 <= t <= 65535:
+            raise ValueError(f"bad residual shape {tuple(residual.shape)} (want [T,4,{NORM_H}])")
+        self._post_norm_li.launch(
+            (t,), (256,), 0,
+            [(comb_mix.data_ptr(), ctypes.c_void_p), (residual.data_ptr(), ctypes.c_void_p),
+             (post_mix.data_ptr(), ctypes.c_void_p), (x.data_ptr(), ctypes.c_void_p),
+             (out_resid.data_ptr(), ctypes.c_void_p),
+             (pre_mix.data_ptr() if pre_mix is not None else 0, ctypes.c_void_p),
+             (norm_weight.data_ptr(), ctypes.c_void_p), (layer_input.data_ptr(), ctypes.c_void_p),
+             (float(norm_eps), ctypes.c_float)],
+            pdl=pdl,
+        )
+
+
 def det_post(dk, x, residual, post_layer_mix, comb_res_mix):
     """Drop-in for vLLM mhc_post_tilelang (bitwise); inputs contiguous, T <= MAX_T."""
     import torch
@@ -176,6 +195,41 @@ def det_post(dk, x, residual, post_layer_mix, comb_res_mix):
     out = torch.empty_like(residual)
     dk.post(x, residual, post_layer_mix, comb_res_mix, out)
     return out
+
+
+def det_post_pre_overlap(dk, fnp, x_in, residual, post_layer_mix, comb_res_mix, fn, hc_scale,
+                         hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value,
+                         sinkhorn_repeat, pre_mix, norm_weight, norm_eps, defer):
+    """Fused mhc_post + mhc_det_norm_li (1 launch) + deferred prenorm GEMM & coef on side stream."""
+    import torch
+
+    num_tokens, hc_mult, hidden_size = residual.shape
+    input_size = hc_mult * hidden_size
+    mix_size = hc_mult * (hc_mult + 2)
+    dev = residual.device
+    out_resid = torch.empty_like(residual)
+    next_pre_mix = torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=dev)
+    post = torch.empty_like(next_pre_mix)
+    comb = torch.empty(num_tokens, hc_mult * hc_mult, dtype=torch.float32, device=dev)
+    layer_input = torch.empty(num_tokens, hidden_size, dtype=torch.bfloat16, device=dev)
+    mixes = torch.empty(SPLITS, num_tokens, mix_size, dtype=torch.float32, device=dev)
+    sqrsum = torch.empty(SPLITS, num_tokens, dtype=torch.float32, device=dev)
+
+    dk.post_norm_li(x_in, residual, post_layer_mix, comb_res_mix, out_resid, pre_mix,
+                    norm_weight, layer_input, norm_eps, pdl=True)
+
+    x_flat = out_resid.view(num_tokens, input_size)
+    nargs = (mixes, sqrsum, hc_scale, hc_base, out_resid, pre_mix, norm_weight, post, comb,
+             layer_input, next_pre_mix, input_size, rms_eps, hc_pre_eps, hc_sinkhorn_eps,
+             hc_post_mult_value, sinkhorn_repeat, norm_eps)
+
+    def launch():
+        dk.gemm_pk(x_flat, fnp, mixes, sqrsum, pdl=False)
+        dk.norm(*nargs, part="coef")
+
+    defer(launch, (x_flat, fnp, mixes, sqrsum, out_resid, pre_mix, hc_scale, hc_base, norm_weight,
+                   post, comb, layer_input, next_pre_mix))
+    return out_resid, post.unsqueeze(-1), comb.view(num_tokens, hc_mult, hc_mult), layer_input, next_pre_mix
 
 
 def det_pre_delayed(dk, fnp, residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps,
@@ -235,12 +289,136 @@ def det_pre_delayed(dk, fnp, residual, fn, hc_scale, hc_base, rms_eps, hc_pre_ep
 # Lever: env, weight packing + self-test after load, dispatch
 # ---------------------------------------------------------------------------------------------
 ENV = "DSV41_MHC_DET_SPLITS"
+ENV_FUSE_POST_LI = "DSV41_MHC_DET_FUSE_POST_LI"
 # Boot-log markers for tools/engagement_audit.py.
 LOG_ENGAGED = "dsv41: mhc det engaged"
 LOG_DISARMED = "dsv41: mhc det lever is OFF"
+LOG_FUSE_POST_LI = "dsv41: mhc det post+norm_li fusion engaged"
 MODEL_MOD = "vllm.models.deepseek_v4_1.nvidia.model"
 DSPARK_MOD = "vllm.models.deepseek_v4_1.nvidia.dspark"
 STOCK_MOD = "vllm.model_executor.kernels.mhc.tilelang"
+
+
+def fuse_post_li_from_env(env) -> bool:
+    raw = (env.get(ENV_FUSE_POST_LI, "1") or "1").strip()
+    return raw == "1"
+
+
+_FWD_ATTN_OLD = """    else:
+        residual = mhc_post_tilelang(x, residual, post_mix, res_mix)
+        if self.engram is not None and engram_hashes is not None:
+            # Engram injection happens between the previous sublayer's
+            # post and this block's pre, on the full hc stream, so the
+            # mix coefficients see the injected stream.
+            residual = self.engram(
+                residual,
+                engram_hashes[:, self.engram.layer_hash_index],
+                engram_mask,
+            )
+        post_mix, res_mix, x, attn_pre = mhc_pre_delayed_tilelang(
+            residual,
+            self.hc_attn_fn,
+            self.hc_attn_scale,
+            self.hc_attn_base,
+            self.rms_norm_eps,
+            self.hc_eps,
+            self.hc_eps,
+            self.hc_post_alpha,
+            self.hc_sinkhorn_iters,
+            pre_mix=pre_mix,
+            norm_weight=self.attn_norm.weight,
+            norm_eps=self.attn_norm.variance_epsilon,
+        )"""
+
+_FWD_ATTN_NEW = """    else:
+        if self.engram is not None and engram_hashes is not None:
+            residual = mhc_post_tilelang(x, residual, post_mix, res_mix)
+            # Engram injection happens between the previous sublayer's
+            # post and this block's pre, on the full hc stream, so the
+            # mix coefficients see the injected stream.
+            residual = self.engram(
+                residual,
+                engram_hashes[:, self.engram.layer_hash_index],
+                engram_mask,
+            )
+            post_mix, res_mix, x, attn_pre = mhc_pre_delayed_tilelang(
+                residual,
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                self.rms_norm_eps,
+                self.hc_eps,
+                self.hc_eps,
+                self.hc_post_alpha,
+                self.hc_sinkhorn_iters,
+                pre_mix=pre_mix,
+                norm_weight=self.attn_norm.weight,
+                norm_eps=self.attn_norm.variance_epsilon,
+            )
+        else:
+            residual, post_mix, res_mix, x, attn_pre = _dsv41_mhc_post_and_pre(
+                x,
+                residual,
+                post_mix,
+                res_mix,
+                self.hc_attn_fn,
+                self.hc_attn_scale,
+                self.hc_attn_base,
+                self.rms_norm_eps,
+                self.hc_eps,
+                self.hc_eps,
+                self.hc_post_alpha,
+                self.hc_sinkhorn_iters,
+                pre_mix=pre_mix,
+                norm_weight=self.attn_norm.weight,
+                norm_eps=self.attn_norm.variance_epsilon,
+            )"""
+
+_FWD_FFN_OLD = """    residual = mhc_post_tilelang(x, residual, post_mix, res_mix)
+    post_mix, res_mix, x, ffn_pre = mhc_pre_delayed_tilelang(
+        residual,
+        self.hc_ffn_fn,
+        self.hc_ffn_scale,
+        self.hc_ffn_base,
+        self.rms_norm_eps,
+        self.hc_eps,
+        self.hc_eps,
+        self.hc_post_alpha,
+        self.hc_sinkhorn_iters,
+        pre_mix=attn_pre,
+        norm_weight=self.ffn_norm.weight,
+        norm_eps=self.ffn_norm.variance_epsilon,
+    )"""
+
+_FWD_FFN_NEW = """    residual, post_mix, res_mix, x, ffn_pre = _dsv41_mhc_post_and_pre(
+        x,
+        residual,
+        post_mix,
+        res_mix,
+        self.hc_ffn_fn,
+        self.hc_ffn_scale,
+        self.hc_ffn_base,
+        self.rms_norm_eps,
+        self.hc_eps,
+        self.hc_eps,
+        self.hc_post_alpha,
+        self.hc_sinkhorn_iters,
+        pre_mix=attn_pre,
+        norm_weight=self.ffn_norm.weight,
+        norm_eps=self.ffn_norm.variance_epsilon,
+    )"""
+
+
+def patch_decoder_layer_forward_source(src: str) -> str:
+    """Rewrite DeepseekV4DecoderLayer.forward so non-Engram post->pre pairs fuse."""
+    import textwrap
+
+    src = textwrap.dedent(src)
+    if "_dsv41_mhc_post_and_pre" in src:
+        return src
+    if src.count(_FWD_ATTN_OLD) != 1 or src.count(_FWD_FFN_OLD) != 1:
+        raise ValueError("DeepseekV4DecoderLayer.forward anchors not found verbatim")
+    return src.replace(_FWD_ATTN_OLD, _FWD_ATTN_NEW, 1).replace(_FWD_FFN_OLD, _FWD_FFN_NEW, 1)
 
 
 def splits_from_env(env) -> int | None:
@@ -271,6 +449,8 @@ class _State:
         self.misses = 0
         self.captured = False  # a CUDA graph holds packed-fn pointers
         self.ovl = None  # mhc_det_overlap, when DSV41_MHC_DET_OVERLAP=1 armed
+        self.fuse_post_li_want = False
+        self.fuse_post_li_on = False
         self.max_t = MAX_T  # WIDE_T after the T 17..24 self-tests pass
         self.wide_failed = False  # a T 17..24 self-test failed (any label): T > MAX_T stays stock
 
@@ -401,6 +581,44 @@ def _selftest_overlap(layer, fn, packed, tokens) -> str | None:
     return None
 
 
+def _selftest_post_norm_li(layer, fn, packed, tokens) -> str | None:
+    """Fused mhc_det_post_norm_li + deferred coef vs stock (post -> pre), bitwise."""
+    import torch
+
+    ov = _S.ovl
+    norm = layer.attn_norm
+    args = (layer.hc_attn_scale, layer.hc_attn_base, layer.rms_norm_eps, layer.hc_eps, layer.hc_eps,
+            layer.hc_post_alpha, layer.hc_sinkhorn_iters)
+    dev = fn.device
+    for t in tokens:
+        g = torch.Generator(device=dev).manual_seed(91 * t + 7)
+        residual = (_randn(g, t, 4, 5120) * 4).to(torch.bfloat16)
+        x_in = (_randn(g, t, 5120) * 2).to(torch.bfloat16)
+        post_in = (2 * torch.sigmoid(_randn(g, t, 4, 1))).contiguous()
+        comb_in = torch.softmax(_randn(g, t, 4, 4) * 3, -1).contiguous()
+        pre_mix = torch.softmax(_randn(g, t, 4), -1).contiguous()
+        ref_res = _S.stock_post(x_in, residual, post_in, comb_in)
+        ref_pre = _S.stock_pre(
+            ref_res, fn, *args, pre_mix=pre_mix, norm_weight=norm.weight, norm_eps=norm.variance_epsilon
+        )
+        for how in ("fork", "in_place"):
+            got = det_post_pre_overlap(
+                _S.dk, packed, x_in, residual, post_in, comb_in, fn, *args,
+                pre_mix=pre_mix, norm_weight=norm.weight, norm_eps=norm.variance_epsilon,
+                defer=ov.defer,
+            )
+            if how == "fork":
+                ov._fork(ov._S.pending)
+            ov.settle()
+            names = ("residual", "post_mix", "comb_mix", "layer_input", "pre_mix")
+            refs = (ref_res,) + tuple(ref_pre)
+            for name, a, b in zip(names, refs, got):
+                if not torch.equal(_bits(a), _bits(b)):
+                    return f"post_norm_li {how} T={t} {name}: {int((_bits(a) != _bits(b)).sum())} elements differ"
+    torch.cuda.synchronize()
+    return None
+
+
 def prepare(model, label: str) -> None:
     """After weight load: compile the kernels, pack every mHC fn, self-test bitwise, engage.
 
@@ -492,6 +710,17 @@ def prepare(model, label: str) -> None:
     ov.engage(label, "layer_input right after the post; prenorm GEMM + sinkhorn forked under the next "
                      "all-reduce; split path bitwise equal to stock (fork and in place, T 1/4/16"
                      f"{'/' + str(WIDE_T) if _S.max_t == WIDE_T else ''})")
+    if _S.fuse_post_li_want and not _S.fuse_post_li_on:
+        try:
+            pts = (1, 4, 16) + ((24, WIDE_T) if _S.max_t == WIDE_T else ())
+            ferr = _selftest_post_norm_li(layer, fn, _lookup(fn), pts)
+        except Exception as exc:  # noqa: BLE001
+            ferr = f"self-test raised {exc!r}"
+        if ferr:
+            print(f"dsv41: mhc det post+norm_li fusion skipped ({ferr}); unfused post+li stays", flush=True)
+        else:
+            _S.fuse_post_li_on = True
+            print(f"{LOG_FUSE_POST_LI}: {label}: bitwise equal to stock (T={pts})", flush=True)
 
 
 def _selftest_wide(tested) -> str | None:
@@ -588,6 +817,71 @@ def _pre(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps, 
                         norm_weight=norm_weight, norm_eps=norm_eps)
 
 
+def _post_and_pre(x, residual, post_layer_mix, comb_res_mix, fn, hc_scale, hc_base, rms_eps,
+                  hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
+                  pre_mix=None, norm_weight=None, norm_eps=1e-6):
+    """Fused post+norm_li + deferred coef when overlap & fusion are engaged; else _post -> _pre."""
+    import torch
+
+    ov = _S.ovl
+    if (
+        _S.fuse_post_li_on
+        and ov is not None
+        and ov.active()
+        and residual.dim() == 3
+        and 1 <= residual.shape[0] <= _S.max_t
+        and tuple(residual.shape[1:]) == (4, NORM_H)
+        and residual.dtype == torch.bfloat16
+        and x.dtype == torch.bfloat16
+        and tuple(x.shape) == (residual.shape[0], NORM_H)
+        and post_layer_mix.dtype == torch.float32
+        and comb_res_mix.dtype == torch.float32
+        and post_layer_mix.numel() == residual.shape[0] * 4
+        and comb_res_mix.numel() == residual.shape[0] * 16
+        and all(t.is_contiguous() and t.is_cuda for t in (x, residual, post_layer_mix, comb_res_mix))
+        and _pre_eligible(residual, fn, pre_mix, None, norm_weight)
+    ):
+        ov.settle()
+        packed = _lookup(fn)
+        if packed is not None:
+            return det_post_pre_overlap(
+                _S.dk, packed, x, residual, post_layer_mix, comb_res_mix, fn, hc_scale, hc_base,
+                rms_eps, hc_pre_eps, hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
+                pre_mix, norm_weight, norm_eps, ov.defer,
+            )
+    new_resid = _post(x, residual, post_layer_mix, comb_res_mix)
+    post_out, comb_out, layer_in, next_pre = _pre(
+        new_resid, fn, hc_scale, hc_base, rms_eps, hc_pre_eps, hc_sinkhorn_eps,
+        hc_post_mult_value, sinkhorn_repeat, pre_mix=pre_mix, norm_weight=norm_weight,
+        norm_eps=norm_eps,
+    )
+    return new_resid, post_out, comb_out, layer_in, next_pre
+
+
+def _patch_decoder_layer_forward(model_mod) -> bool:
+    import inspect
+
+    cls = getattr(model_mod, "DeepseekV4DecoderLayer", None)
+    if cls is None or getattr(cls.forward, "_dsv41_mhc_post_pre", False):
+        return bool(cls is not None and getattr(cls.forward, "_dsv41_mhc_post_pre", False))
+    try:
+        patched = patch_decoder_layer_forward_source(inspect.getsource(cls.forward))
+        model_mod._dsv41_mhc_post_and_pre = _post_and_pre
+        local_ns: dict = {}
+        exec(
+            compile(patched, f"{getattr(model_mod, '__file__', 'model.py')} [dsv41 mhc_post_pre]", "exec"),
+            model_mod.__dict__,
+            local_ns,
+        )
+        new_fwd = local_ns["forward"]
+        new_fwd._dsv41_mhc_post_pre = True
+        cls.forward = new_fwd
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"dsv41: mhc det post+norm_li forward hook skipped ({exc!r}); unfused stays", flush=True)
+        return False
+
+
 def _after(cls, name: str, label: str, walk) -> None:
     orig = getattr(cls, name)
 
@@ -640,3 +934,5 @@ def install(env=None) -> None:
 
     if mhc_det_overlap.install(env) == "armed":
         _S.ovl = mhc_det_overlap
+        if fuse_post_li_from_env(env) and _patch_decoder_layer_forward(m):
+            _S.fuse_post_li_want = True

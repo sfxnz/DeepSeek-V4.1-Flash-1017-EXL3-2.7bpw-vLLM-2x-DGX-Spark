@@ -1,0 +1,21 @@
+url=http://127.0.0.1:8000/v1/chat/completions model=deepseek-ai/DeepSeek-V4.1-Flash-1017 max_tokens=512 temperature=0.2 runs=3 phase=lail_prose c=1
+run=1 {"ttft_s": 0.2229718053713441, "decode_s": 12.058108855970204, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 249, "lail_tok_s": 42.46105306525732, "recipe_tok_s": 42.37812132098924, "tokens_per_chunk": 2.0562248995983934, "repeat_ratio": 0.002364066193853428, "collapsed": false, "preview": "The KV cache is the product, not a leftover after util. That inversion is the whole game on a box like the Spark, because unified memory collapses the boundary that used to let you pretend prefill and decode lived in separate economies. On ", "acceptance_len": 2.060483870967742, "draft_acceptance_rate": 0.2120967741935484}
+run=2 {"ttft_s": 0.244147386867553, "decode_s": 12.496917712967843, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 260, "lail_tok_s": 40.97010252925857, "recipe_tok_s": 40.89008279775611, "tokens_per_chunk": 1.9692307692307693, "repeat_ratio": 0.002380952380952381, "collapsed": false, "preview": "The scheduler's admission policy is where this becomes visible. When four tabs each hold a 30k-token system prompt and the agent fans out a tool call, the prefill for the shared prefix is amortized across sessions only if the runtime actual", "acceptance_len": 1.972972972972973, "draft_acceptance_rate": 0.1945945945945946}
+run=3 {"ttft_s": 0.21537110395729542, "decode_s": 12.41582010127604, "prompt_tokens": 61, "completion_tokens": 512, "finish_reason": "length", "chunks": 255, "lail_tok_s": 41.237710906215455, "recipe_tok_s": 41.15716850210175, "tokens_per_chunk": 2.007843137254902, "repeat_ratio": 0.002457002457002457, "collapsed": false, "preview": "The KV cache is the product, not a leftover after util. Once you internalize that, the whole scheduling problem inverts: you stop asking \"how much cache can I afford to keep\" and start asking \"which cache is worth keeping, and for whom.\" On", "acceptance_len": 2.0118110236220472, "draft_acceptance_rate": 0.20236220472440944}
+natural phase=lail_prose completion_tokens=512 finish_reason=length
+SUMMARY {
+  "phase": "lail_prose",
+  "concurrency": 1,
+  "max_tokens": 512,
+  "temperature": 0.2,
+  "n": 3,
+  "median_lail_tok_s": 41.237710906215455,
+  "median_recipe_tok_s": 41.15716850210175,
+  "median_ttft_s": 0.2229718053713441,
+  "median_completion_tokens": 512,
+  "natural_completion_tokens": 512,
+  "natural_finish_reason": "length",
+  "post_eos_fraction": 0.0,
+  "median_acceptance_len": 2.0118110236220472,
+  "median_draft_acceptance_rate": 0.20236220472440944
+}

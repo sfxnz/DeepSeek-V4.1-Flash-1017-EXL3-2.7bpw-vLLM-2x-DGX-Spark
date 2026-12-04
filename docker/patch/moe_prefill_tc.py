@@ -49,8 +49,10 @@ LOG_ENGAGED = "dsv41: moe prefill tc self-check ok"
 LOG_DISARMED = "dsv41: moe prefill tc DISABLED ->"
 
 ENV = "DSV41_MOE_PREFILL_TC"
+ENV_FUSE_SHARED = "DSV41_MOE_PREFILL_FUSE_SHARED"
 DEFAULT_MIN_ROWS = 9
 LOG_TEMPS = "dsv41: moe prefill tc: exl3_moe scratch allocated at the first stock call"
+LOG_FUSE_SHARED = "dsv41: moe prefill tc fused shared_out accumulation engaged"
 DEFAULT_VERIFY = 2
 TOL_MAX = 2e-2
 TOL_RMS = 5e-3
@@ -62,8 +64,10 @@ SOURCES = ("moe_prefill_tc.cu", "moe_prefill_tc.cuh")
 PREBUILT_ROOT = Path("/opt/dsv41-moe-prefill-tc")
 MODULE_PREFIX = "dsv41_moe_prefill_tc_"
 
+_FUSE_TLS = threading.local()
 _STATE = {"armed": True, "bypass": False, "checked": False, "verify_left": DEFAULT_VERIFY,
-          "min_rows": DEFAULT_MIN_ROWS, "bf16_out": False, "fp8_mode": 0, "reasons": set(),
+          "min_rows": DEFAULT_MIN_ROWS, "bf16_out": False, "fp8_mode": 0, "fuse_shared": False,
+          "fuse_shared_logged": False, "reasons": set(),
           "lazy_temps": False, "temps_logged": False}
 
 # build_exl3_fused_state's exl3_moe scratch allocation (vllm_exl3 d3cfd39 + widen_p2b_kbits, e15-kbits), and
@@ -278,8 +282,17 @@ PTR_NAMES = ("gate_trellis", "gate_suh", "gate_svh", "up_trellis", "up_suh", "up
              "down_trellis", "down_suh", "down_svh")
 
 
-def run(mod, x2d, ids, weights, layer, inners, expert_map, limit, map_topk_to_local):
-    """fp32 [T, hidden] routed output (the stock apply_exl3_fused_moe contract)."""
+def fuse_shared_enabled(env=None) -> bool:
+    """DSV41_MOE_PREFILL_FUSE_SHARED=1: accumulate routed MoE directly into BF16 shared_out."""
+    env = os.environ if env is None else env
+    raw = env.get(ENV_FUSE_SHARED, "")
+    if raw == "":
+        return False
+    return raw == "1"
+
+
+def run(mod, x2d, ids, weights, layer, inners, expert_map, limit, map_topk_to_local, acc_out=None):
+    """fp32 or bf16 [T, hidden] routed output (accumulating into acc_out when safe and BF16)."""
     import torch
 
     tokens, hidden = x2d.shape
@@ -295,7 +308,16 @@ def run(mod, x2d, ids, weights, layer, inners, expert_map, limit, map_topk_to_lo
     weight_sorted = weights.reshape(-1).to(torch.float16)[order]  # the stock path's fp16 routing weights
     slots = tokens * topk
     out_dtype = torch.bfloat16 if (_STATE["bf16_out"] and x2d.dtype == torch.bfloat16) else torch.float32
-    out = torch.zeros(tokens, hidden, dtype=out_dtype, device=dev)
+    use_acc = (
+        acc_out is not None
+        and out_dtype == torch.bfloat16
+        and acc_out.is_cuda
+        and acc_out.dtype == torch.bfloat16
+        and tuple(acc_out.shape) == (tokens, hidden)
+        and acc_out.is_contiguous()
+        and acc_out.data_ptr() != x2d.data_ptr()
+    )
+    out = acc_out if use_acc else torch.zeros(tokens, hidden, dtype=out_dtype, device=dev)
     items1 = torch.empty(4 * (-(-slots // int(mod.MT1)) + n_exp), dtype=torch.int32, device=dev)
     items2 = torch.empty(4 * (-(-slots // int(mod.MT2)) + n_exp), dtype=torch.int32, device=dev)
     ctrl = torch.empty(4, dtype=torch.int32, device=dev)
@@ -418,6 +440,8 @@ def install() -> str:
     _STATE["verify_left"] = verify_calls()
     _STATE["bf16_out"] = bf16_out_enabled()
     _STATE["fp8_mode"] = fp8_mode()
+    _STATE["fuse_shared"] = fuse_shared_enabled() and _STATE["bf16_out"]
+    _STATE["fuse_shared_logged"] = False
     map_local = exl3.map_topk_to_local
     scratch = install_lazy_temps(exl3)
 
@@ -472,16 +496,29 @@ def install() -> str:
         if reason is not None:
             _note(reason)
             return fallback(*args)
+        # Only accumulate directly into shared_out once boot self-check and verify calls
+        # are complete (isolated buffer during check/verify/fallback prevents any mutation).
+        cand_acc = None
+        if _STATE["fuse_shared"] and _STATE["checked"] and _STATE["verify_left"] == 0:
+            cand_acc = getattr(_FUSE_TLS, "acc_out", None)
         try:
             mod = ext()
             if not _STATE["checked"]:
                 _STATE["checked"] = True
                 if not self_check(mod, layer, inners, x2d, limit):
                     return fallback(*args)
-            out = run(mod, x2d, ids, weights, layer, inners, expert_map, limit, map_local)
+            if cand_acc is not None:
+                out = run(mod, x2d, ids, weights, layer, inners, expert_map, limit, map_local, acc_out=cand_acc)
+            else:
+                out = run(mod, x2d, ids, weights, layer, inners, expert_map, limit, map_local)
         except Exception as exc:  # noqa: BLE001 - the stock path keeps serving
             _disarm(f"{type(exc).__name__}: {exc}"[:300])
             return fallback(*args)
+        if cand_acc is not None and out is cand_acc:
+            _FUSE_TLS.consumed = True
+            if not _STATE["fuse_shared_logged"]:
+                _STATE["fuse_shared_logged"] = True
+                print(f"{LOG_FUSE_SHARED} (T={int(x2d.shape[0])}, H={int(x2d.shape[1])})", flush=True)
         if _STATE["verify_left"] > 0:
             _STATE["verify_left"] -= 1
             ref = stock(*args)
@@ -495,8 +532,138 @@ def install() -> str:
     apply_exl3_fused_moe._dsv41_moe_prefill_tc = True
     apply_exl3_fused_moe.__wrapped__ = orig
     exl3.apply_exl3_fused_moe = apply_exl3_fused_moe
+
+    fuse_detail = ""
+    if _STATE["fuse_shared"]:
+        fuse_detail = _install_fuse_shared_hooks(exl3)
     return (f"vllm_exl3 apply_exl3_fused_moe wrapped (min rows {_STATE['min_rows']}, "
-            f"verify {_STATE['verify_left']}; self-check at the first eager call; exl3_moe scratch {scratch})")
+            f"verify {_STATE['verify_left']}; self-check at the first eager call; "
+            f"exl3_moe scratch {scratch}{fuse_detail})")
+
+
+def _install_fuse_shared_hooks(exl3) -> str:
+    """Wrap MoERunner.forward + Exl3MoEMethod.apply + MoERunner._maybe_apply_routed_scale_to_output.
+
+    Keeps _apply_quant_method and _maybe_combine returning non-optional (shared_out, fused_out)
+    so _maybe_combine's `assert shared_output is not None` and torch.ops.vllm.moe_forward_shared's
+    schema stay 100% intact, then suppresses the duplicate `shared_output + fused_output` add
+    right after _unpack(result) when dn_kernel_fp8 already accumulated routed output into shared_out.
+    """
+    try:
+        from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+    except Exception:  # noqa: BLE001 - host unit tests without full vLLM runner
+        return ""
+
+    exl3_method_cls = getattr(exl3, "Exl3MoEMethod", None)
+    if (
+        exl3_method_cls is None
+        or not hasattr(exl3_method_cls, "apply")
+        or not hasattr(MoERunner, "forward")
+        or not hasattr(MoERunner, "_apply_quant_method")
+        or not hasattr(MoERunner, "_maybe_apply_routed_scale_to_output")
+    ):
+        return ""
+    if getattr(MoERunner.forward, "_dsv41_fuse_shared", False):
+        return "; fuse_shared already installed"
+
+    orig_runner_forward = MoERunner.forward
+    orig_runner_apply = MoERunner._apply_quant_method
+    orig_maybe_scale = MoERunner._maybe_apply_routed_scale_to_output
+    orig_exl3_apply = exl3_method_cls.apply
+
+    def _wrapped_runner_forward(self, *args, **kwargs):
+        prev_allow = getattr(_FUSE_TLS, "allow", False)
+        prev_consumed = getattr(_FUSE_TLS, "consumed", False)
+        prev_acc = getattr(_FUSE_TLS, "acc_out", None)
+        _FUSE_TLS.allow = False
+        _FUSE_TLS.consumed = False
+        _FUSE_TLS.acc_out = None
+        try:
+            return orig_runner_forward(self, *args, **kwargs)
+        finally:
+            _FUSE_TLS.allow = prev_allow
+            _FUSE_TLS.consumed = prev_consumed
+            _FUSE_TLS.acc_out = prev_acc
+
+    def _wrapped_runner_apply(
+        self,
+        hidden_states,
+        router_logits,
+        shared_experts_input,
+        input_ids=None,
+        shared_experts_overlapping=False,
+    ):
+        _FUSE_TLS.allow = (
+            _STATE["armed"]
+            and _STATE["fuse_shared"]
+            and _STATE["checked"]
+            and _STATE["verify_left"] == 0
+            and not shared_experts_overlapping
+            and self._shared_experts is not None
+            and not getattr(self, "_fused_output_is_reduced", False)
+            and float(getattr(self, "routed_scaling_factor", 1.0)) == 1.0
+        )
+        _FUSE_TLS.consumed = False
+        _FUSE_TLS.acc_out = None
+        try:
+            return orig_runner_apply(
+                self,
+                hidden_states,
+                router_logits,
+                shared_experts_input,
+                input_ids=input_ids,
+                shared_experts_overlapping=shared_experts_overlapping,
+            )
+        finally:
+            _FUSE_TLS.allow = False
+            _FUSE_TLS.acc_out = None
+
+    def _wrapped_exl3_apply(
+        self,
+        layer,
+        x,
+        topk_weights,
+        topk_ids,
+        shared_experts,
+        shared_experts_input,
+    ):
+        if getattr(_FUSE_TLS, "allow", False) and shared_experts is not None:
+            idx = getattr(shared_experts, "_output_idx", 0)
+            outs = getattr(shared_experts, "_output", None)
+            if isinstance(outs, list) and 0 <= idx < len(outs) and outs[idx] is not None:
+                _FUSE_TLS.acc_out = outs[idx]
+        try:
+            return orig_exl3_apply(
+                self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
+            )
+        finally:
+            _FUSE_TLS.acc_out = None
+
+    def _wrapped_maybe_scale(self, shared_output, fused_output):
+        if (
+            getattr(_FUSE_TLS, "consumed", False)
+            and shared_output is not None
+            and fused_output is not None
+            and shared_output.data_ptr() == fused_output.data_ptr()
+        ):
+            _FUSE_TLS.consumed = False
+            return None, fused_output
+        return orig_maybe_scale(self, shared_output, fused_output)
+
+    _wrapped_runner_forward._dsv41_fuse_shared = True
+    _wrapped_runner_forward.__wrapped__ = orig_runner_forward
+    _wrapped_runner_apply._dsv41_fuse_shared = True
+    _wrapped_runner_apply.__wrapped__ = orig_runner_apply
+    _wrapped_maybe_scale._dsv41_fuse_shared = True
+    _wrapped_maybe_scale.__wrapped__ = orig_maybe_scale
+    _wrapped_exl3_apply._dsv41_fuse_shared = True
+    _wrapped_exl3_apply.__wrapped__ = orig_exl3_apply
+
+    MoERunner.forward = _wrapped_runner_forward
+    MoERunner._apply_quant_method = _wrapped_runner_apply
+    MoERunner._maybe_apply_routed_scale_to_output = _wrapped_maybe_scale
+    exl3_method_cls.apply = _wrapped_exl3_apply
+    return "; fuse_shared armed"
 
 
 def main(argv: list[str] | None = None) -> int:
