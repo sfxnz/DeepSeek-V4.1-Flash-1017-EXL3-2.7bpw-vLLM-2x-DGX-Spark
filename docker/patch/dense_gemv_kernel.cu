@@ -256,6 +256,74 @@ __device__ __forceinline__ void act_store(const Params& p, const ActRegs<NBS>& a
   }
 }
 
+// Stage one KC-span into a per-span buffer (stream mode) or into a full-K buffer (full mode),
+// processing 8 rows at a time so register usage stays bounded even at MR = 24 / 32.
+template <int IN_MODE, int KBS, int MR, bool LOCAL_SPAN>
+__device__ __forceinline__ void act_stage_chunked(const Params& p, int span, uint8_t* s_xf, uint8_t* s_xs, int tid,
+                                                  int nthr, int g) {
+  constexpr int ROW_CHUNK = 8;
+  constexpr int NBS_CHUNK = (ROW_CHUNK * KBS * 4 + 64 - 1) / 64;
+  const int KB = p.K >> 5;
+  for (int row0 = 0; row0 < p.M; row0 += ROW_CHUNK) {
+    const int rows_here = min(ROW_CHUNK, p.M - row0);
+    const int subs = rows_here * KBS * 4;
+    ActRegs<NBS_CHUNK> ar;
+#pragma unroll
+    for (int j = 0; j < NBS_CHUNK; ++j) {
+      const int i = tid + j * nthr;
+      ar.v[j] = make_uint4(0, 0, 0, 0);
+      ar.ue[j] = 127;
+      if (i < subs) {
+        const int lm = i / (KBS * 4), rem = i - lm * (KBS * 4);
+        const int m = row0 + lm;
+        const int kb = span * KBS + (rem >> 2), t = rem & 3;
+        if constexpr (IN_MODE == IN_BF16) {
+          ar.v[j] = *reinterpret_cast<const uint4*>(p.x + (size_t)m * p.ldx + kb * 32 + t * 8);
+        } else {
+          const uint2 u = *reinterpret_cast<const uint2*>(p.xq + g * p.xq_gstride + (size_t)m * p.ldxq + kb * 32 +
+                                                          t * 8);
+          ar.v[j].x = u.x;
+          ar.v[j].y = u.y;
+          if (t == 0) {
+            if (p.xs_mode == XS_SWZ128X4) {
+              ar.ue[j] = p.xs[swz_offset(m, kb, (KB + 3) >> 2)];
+            } else {
+              const uint32_t w = reinterpret_cast<const uint32_t*>(p.xs)[g * p.xs_gstride + m + (kb >> 2) * p.xs_tal];
+              ar.ue[j] = (w >> (8 * (kb & 3))) & 0xFFu;
+            }
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int j = 0; j < NBS_CHUNK; ++j) {
+      const int i = tid + j * nthr;
+      uint32_t w0 = ar.v[j].x, w1 = ar.v[j].y, ue = ar.ue[j];
+      if constexpr (IN_MODE == IN_BF16) {
+        float a = fmaxf(fmaxf(bf16x2_absmax(ar.v[j].x), bf16x2_absmax(ar.v[j].y)),
+                        fmaxf(bf16x2_absmax(ar.v[j].z), bf16x2_absmax(ar.v[j].w)));
+        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+        const float kInv448 = (float)(1.0 / 448.0);
+        ue = float_to_ue8m0(__fmul_rn(a, kInv448));
+        const float inv = ue8m0_to_inv_scale(ue);
+        w0 = bf16x2_to_e4m3x2(ar.v[j].x, inv) | (bf16x2_to_e4m3x2(ar.v[j].y, inv) << 16);
+        w1 = bf16x2_to_e4m3x2(ar.v[j].z, inv) | (bf16x2_to_e4m3x2(ar.v[j].w, inv) << 16);
+      }
+      if (i < subs) {
+        const int lm = i / (KBS * 4), rem = i - lm * (KBS * 4);
+        const int m = row0 + lm;
+        const int j_kb = LOCAL_SPAN ? (rem >> 2) : (span * KBS + (rem >> 2));
+        const int t = rem & 3;
+        uint32_t* dst = reinterpret_cast<uint32_t*>(s_xf + j_kb * (MR * 32) + (4 * m + 2 * (t & 1)) * 8 + (t >> 1) * 4);
+        dst[0] = w0;
+        dst[2] = w1;
+        if (t == 0) s_xs[j_kb * MR + m] = (uint8_t)ue;
+      }
+    }
+  }
+}
+
 template <int KC, int SMODE>
 struct Geom {
   static constexpr int KBS = KC / 32;
@@ -265,9 +333,27 @@ struct Geom {
   static constexpr int STAGE_BYTES = (A_BYTES + SC_BYTES + 127) & ~127;
 };
 
+// Streaming 2-slot activation ring in smem (independent of K) unlocks MR=24/32 and W=3..4 on
+// large-K shapes (qkv_a, wo_b, wo_a, shared_gate_up, lm_head, engram_wkv, main_proj) within
+// GB10's 101,376 B dynamic smem limit.
+template <int W, int S, int KC, int SMODE, int MR>
+constexpr bool use_stream_act() {
+  return (KC == 512) && ((MR >= 24) || (MR >= 16 && W >= 3));
+}
+
+template <int KC, int MR>
+constexpr int act_slot_bytes() {
+  constexpr int KBS = KC / 32;
+  return (MR * KC + ((MR * KBS + 15) & ~15) + 127) & ~127;
+}
+
 template <int W, int S, int KC, int SMODE, int MR>
 constexpr int smem_bytes(int K) {
-  return W * S * Geom<KC, SMODE>::STAGE_BYTES + MR * K + ((MR * (K >> 5) + 15) & ~15);
+  if constexpr (use_stream_act<W, S, KC, SMODE, MR>()) {
+    return W * S * Geom<KC, SMODE>::STAGE_BYTES + 2 * act_slot_bytes<KC, MR>();
+  } else {
+    return W * S * Geom<KC, SMODE>::STAGE_BYTES + MR * K + ((MR * (K >> 5) + 15) & ~15);
+  }
 }
 
 constexpr int SW = 2;  // staging warps per CTA (measured: 1-2 us/call better than a CTA-wide staging barrier)
@@ -279,38 +365,194 @@ __global__ void __launch_bounds__((W + SW) * 32) gemv_kernel(const Params p) {
   constexpr int KBS = GM::KBS, CPR = GM::CPR, A_BYTES = GM::A_BYTES, SC_BYTES = GM::SC_BYTES;
   constexpr int STAGE_BYTES = GM::STAGE_BYTES;
   constexpr int PER_LANE = 16 * CPR / 32;
+  constexpr bool STREAM_ACT = use_stream_act<W, S, KC, SMODE, MR>();
+  constexpr int ACT_SLOT_BYTES = act_slot_bytes<KC, MR>();
   constexpr int NBS = (MR * KBS * 4 + SW * 32 - 1) / (SW * 32);
   extern __shared__ __align__(128) uint8_t smem[];
-  // spans published by each staging warp. One counter per warp: a shared sum
-  // lets a fast warp's span s+1 stand in for a slow warp's span s (measured:
-  // garbage reads in 14 of 564 fused cases before this was per warp).
+  // spans published by each staging warp (used in non-stream mode).
   __shared__ int s_ready[SW];
 
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int grp = blockIdx.x % p.G;  // this CTA's group (0 for a plain GEMV)
+  const int K = p.K, nspan = K / KC;
+  const int Tg = (p.N / p.G) >> 4;
+  const int GW = (gridDim.x / p.G) * W;
+
+  if constexpr (STREAM_ACT) {
+    // Double-buffered 2-slot activation ring: producer warps (warp >= W) and consumer
+    // warps (warp < W) converge on the SAME lexical __syncthreads() barriers (strict CUDA
+    // synccheck compliance) across cta_nsteps = max_ntile * nspan.
+    const int gw0 = (blockIdx.x / p.G) * W;
+    const int cta_ntile = gw0 < Tg ? (Tg - 1 - gw0) / GW + 1 : 0;
+    const int cta_nsteps = cta_ntile * nspan;
+    uint8_t* act_base = smem + W * S * STAGE_BYTES;
+
+    const bool is_prod = (warp >= W);
+    const int tid = threadIdx.x - W * 32;
+    const int nthr = SW * 32;
+
+    const int gw = gw0 + (is_prod ? 0 : warp);
+    const int ntile = (!is_prod && gw < Tg) ? (Tg - 1 - gw) / GW + 1 : 0;
+    const int nsteps = ntile * nspan;
+    const int tile0 = grp * Tg;
+    uint8_t* ring = is_prod ? nullptr : (smem + warp * S * STAGE_BYTES);
+    const uint32_t ring_u32 = is_prod ? 0u : smem_u32(ring);
+
+    auto issue = [&](int s) {
+      if (s < nsteps) {
+        const int ti = s / nspan, span = s - ti * nspan;
+        const int tile = tile0 + gw + ti * GW, n0 = tile * 16, k0 = span * KC;
+        const uint32_t st = ring_u32 + (s % S) * STAGE_BYTES;
+#pragma unroll
+        for (int i = 0; i < PER_LANE; ++i) {
+          const int c = lane + 32 * i, row = c / CPR, ch = c % CPR;
+          cp_async16(st + row * KC + ((ch ^ (row & 7)) << 4), p.w + (size_t)(n0 + row) * K + k0 + ch * 16);
+        }
+        if constexpr (SMODE == COMPACT32) {
+          if (lane < SC_BYTES / 16)
+            cp_async16(st + A_BYTES + lane * 16, p.wscale + ((size_t)(n0 >> 5) * nspan + span) * SC_BYTES + lane * 16);
+        } else {
+#pragma unroll
+          for (int i = 0; i < (SC_BYTES / 16 + 31) / 32; ++i) {
+            const int c = lane + 32 * i;
+            if (c < SC_BYTES / 16)
+              cp_async16(st + A_BYTES + c * 16, p.wscale + ((size_t)tile * nspan + span) * SC_BYTES + c * 16);
+          }
+        }
+      }
+      cp_async_commit();
+    };
+
+    if (is_prod) {
+      pdl_wait();
+      if (cta_nsteps > 0) {
+        act_stage_chunked<IN_MODE, KBS, MR, true>(p, 0, act_base, act_base + MR * KC, tid, nthr, grp);
+      }
+    } else {
+#pragma unroll
+      for (int s = 0; s < S; ++s) issue(s);
+      pdl_wait();
+    }
+    __syncthreads();  // unified barrier: slot 0 of activation ring is now published
+
+    constexpr int MB = (MR + 7) / 8;
+    float acc[MB][4];
+#pragma unroll
+    for (int mb = 0; mb < MB; ++mb) acc[mb][0] = acc[mb][1] = acc[mb][2] = acc[mb][3] = 0.f;
+    const int r = lane >> 2, q = lane & 3;
+    const int lm_row = ((lane >> 3) & 1) * 8 + (lane & 7);
+    const int lm_half = lane >> 4;
+    const int sfa_row = r + 8 * (lane & 1);
+    bool col_live[MB];
+    int xf_off[MB];
+    int xs_off[MB];
+#pragma unroll
+    for (int mb = 0; mb < MB; ++mb) {
+      const int rm = mb * 8 + r;
+      col_live[mb] = rm < p.M;
+      xf_off[mb] = (col_live[mb] ? (mb * 32 + lane) : 0) * 8;
+      xs_off[mb] = col_live[mb] ? rm : 0;
+    }
+
+    for (int s = 0; s < cta_nsteps; ++s) {
+      if (is_prod) {
+        if (s + 1 < cta_nsteps) {
+          const int next_slot = (s + 1) & 1;
+          const int next_span = (s + 1) % nspan;
+          uint8_t* dst_xf = act_base + next_slot * ACT_SLOT_BYTES;
+          act_stage_chunked<IN_MODE, KBS, MR, true>(p, next_span, dst_xf, dst_xf + MR * KC, tid, nthr, grp);
+        }
+      } else {
+        cp_async_wait<S - 1>();
+        __syncwarp();
+        if (s < nsteps) {
+          const int ti = s / nspan, span = s - ti * nspan;
+          const int slot = s & 1;
+          const uint32_t st = ring_u32 + (s % S) * STAGE_BYTES;
+          const uint8_t* stp = ring + (s % S) * STAGE_BYTES;
+          const uint8_t* s_xf_slot = act_base + slot * ACT_SLOT_BYTES;
+          const uint8_t* s_xs_slot = s_xf_slot + MR * KC;
+#pragma unroll
+          for (int j = 0; j < KBS; ++j) {
+            uint32_t a[4];
+            const int ch = 2 * j + lm_half;
+            ldmatrix_x4(a, st + lm_row * KC + ((ch ^ (lm_row & 7)) << 4));
+            uint32_t sfa;
+            if constexpr (SMODE == COMPACT32) sfa = stp[A_BYTES + j];
+            else sfa = stp[A_BYTES + sfa_row * KBS + j];
+#pragma unroll
+            for (int mb = 0; mb < MB; ++mb) {
+              uint2 b = *reinterpret_cast<const uint2*>(s_xf_slot + j * (MR * 32) + xf_off[mb]);
+              uint32_t sfb = s_xs_slot[j * MR + xs_off[mb]];
+              if (!col_live[mb]) {
+                b = make_uint2(0, 0);
+                sfb = 127;
+              }
+              mma_mxf8(acc[mb], a, b.x, b.y, sfa, sfb);
+            }
+          }
+          __syncwarp();
+          issue(s + S);
+          if (span == nspan - 1) {
+            const int n0 = (tile0 + gw + ti * GW) * 16;
+#pragma unroll
+            for (int mb = 0; mb < MB; ++mb) {
+              const int m0 = mb * 8 + 2 * q, m1 = m0 + 1;
+              if (m0 < p.M) {
+                p.y[(size_t)m0 * p.ldy + n0 + r] = __float2bfloat16_rn(acc[mb][0]);
+                p.y[(size_t)m0 * p.ldy + n0 + r + 8] = __float2bfloat16_rn(acc[mb][2]);
+              }
+              if (m1 < p.M) {
+                p.y[(size_t)m1 * p.ldy + n0 + r] = __float2bfloat16_rn(acc[mb][1]);
+                p.y[(size_t)m1 * p.ldy + n0 + r + 8] = __float2bfloat16_rn(acc[mb][3]);
+              }
+              acc[mb][0] = acc[mb][1] = acc[mb][2] = acc[mb][3] = 0.f;
+            }
+          }
+        } else {
+          issue(s + S);
+        }
+      }
+      __syncthreads();  // unified barrier: step s consumed & next_slot published
+    }
+    if (!is_prod) {
+      cp_async_wait<0>();
+      pdl_launch();
+    }
+    return;
+  }
+
   if (threadIdx.x < SW) s_ready[threadIdx.x] = 0;
   __syncthreads();
   if (warp >= W) {  // staging warps: every span in k order, next span's loads in flight
     uint8_t* s_xf = smem + W * S * STAGE_BYTES;
     uint8_t* s_xs = s_xf + MR * p.K;
-    const int tid = threadIdx.x - W * 32, nthr = SW * 32, nspan = p.K / KC;
+    const int tid = threadIdx.x - W * 32, nthr = SW * 32;
     pdl_wait();
-    ActRegs<NBS> cur, nxt;
-    act_load<IN_MODE, NBS, KBS>(p, cur, 0, tid, nthr, grp);
-    for (int span = 0; span < nspan; ++span) {
-      if (span + 1 < nspan) act_load<IN_MODE, NBS, KBS>(p, nxt, span + 1, tid, nthr, grp);
-      act_store<IN_MODE, NBS, KBS, MR>(p, cur, span, s_xf, s_xs, tid, nthr);
-      __threadfence_block();  // span data before the counter (release)
-      __syncwarp();
-      if (lane == 0) atomicAdd(&s_ready[warp - W], 1);
-      cur = nxt;
+    if constexpr (NBS > 16) {
+      // Chunked staging for large MR (e.g. wq_b / shared_down MR=24..32) to prevent register spills.
+      for (int span = 0; span < nspan; ++span) {
+        act_stage_chunked<IN_MODE, KBS, MR, false>(p, span, s_xf, s_xs, tid, nthr, grp);
+        __threadfence_block();
+        __syncwarp();
+        if (lane == 0) atomicAdd(&s_ready[warp - W], 1);
+      }
+    } else {
+      ActRegs<NBS> cur, nxt;
+      act_load<IN_MODE, NBS, KBS>(p, cur, 0, tid, nthr, grp);
+      for (int span = 0; span < nspan; ++span) {
+        if (span + 1 < nspan) act_load<IN_MODE, NBS, KBS>(p, nxt, span + 1, tid, nthr, grp);
+        act_store<IN_MODE, NBS, KBS, MR>(p, cur, span, s_xf, s_xs, tid, nthr);
+        __threadfence_block();  // span data before the counter (release)
+        __syncwarp();
+        if (lane == 0) atomicAdd(&s_ready[warp - W], 1);
+        cur = nxt;
+      }
     }
     return;
   }
-  const int K = p.K, nspan = K / KC;
   // tiles of this CTA's group: global tile = grp*Tg + (gw + ti*GW), Tg = N/G/16
-  const int Tg = (p.N / p.G) >> 4;
-  const int gw = (blockIdx.x / p.G) * W + warp, GW = (gridDim.x / p.G) * W;
+  const int gw = (blockIdx.x / p.G) * W + warp;
   const int ntile = gw < Tg ? (Tg - 1 - gw) / GW + 1 : 0;
   const int nsteps = ntile * nspan;
   const int tile0 = grp * Tg;
@@ -518,6 +760,18 @@ static const Entry kTable[] = {
     DSV41_GEMV_BOTH_INPUTS(4, 2, 384, COMPACT32, 16),  // K 1152, M <= 16
     DSV41_GEMV_BOTH_INPUTS(4, 2, 384, COMPACT32, 20),  // K 1152, M <= 20
     DSV41_GEMV_BOTH_INPUTS(4, 2, 384, COMPACT32, 24),  // K 1152, M <= 24 (C4 k=5)
+    // Perf7 Track A1: widen all dense shapes + lm_head + wo_a to M <= 24 (C4 k=5) and M <= 32 (short TTFT / k>5)
+    DSV41_GEMV_BOTH_INPUTS(3, 2, 512, COMPACT32, 16),  // stream-act K 5120/6144/15360, M <= 16 (66.8 KiB)
+    DSV41_GEMV_BOTH_INPUTS(4, 2, 512, COMPACT32, 16),  // stream-act K 4096/6144/15360, M <= 16 (83.5 KiB)
+    DSV41_GEMV_BOTH_INPUTS(4, 2, 512, TILE, 16),       // stream-act lm_head M <= 16 (84.5 KiB)
+    DSV41_GEMV_BOTH_INPUTS(3, 2, 512, COMPACT32, 24),  // stream-act qkv_a / shared_gate_up M <= 24 (75.3 KiB)
+    DSV41_GEMV_BOTH_INPUTS(4, 2, 512, COMPACT32, 24),  // stream-act wo_b / wo_a / engram / main_proj M <= 24 (91.9 KiB)
+    DSV41_GEMV_BOTH_INPUTS(4, 2, 512, TILE, 24),       // stream-act lm_head M <= 24 (92.9 KiB)
+    DSV41_GEMV_BOTH_INPUTS(3, 2, 512, COMPACT32, 32),  // stream-act K 4096/5120/6144/15360 M <= 32 (83.7 KiB)
+    DSV41_GEMV_BOTH_INPUTS(3, 2, 512, TILE, 32),       // stream-act lm_head M <= 32 (84.5 KiB)
+    DSV41_GEMV_BOTH_INPUTS(2, 2, 640, COMPACT32, 24),  // full-K chunked wq_b K 1280, M <= 24 (73.2 KiB)
+    DSV41_GEMV_BOTH_INPUTS(2, 2, 640, COMPACT32, 32),  // full-K chunked wq_b K 1280, M <= 32 (83.7 KiB)
+    DSV41_GEMV_BOTH_INPUTS(3, 2, 384, COMPACT32, 32),  // full-K chunked shared_down K 1152, M <= 32 (75.6 KiB)
 };
 #undef DSV41_GEMV_BOTH_INPUTS
 

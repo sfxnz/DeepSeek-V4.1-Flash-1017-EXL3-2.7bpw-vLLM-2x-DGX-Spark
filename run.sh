@@ -5,7 +5,7 @@ set -euo pipefail
 # BEGIN generated from recipe.yaml — edit recipe.yaml and run kit/render.py
 MODEL="${MODEL:-sfxnz/DeepSeek-V4.1-Flash-1017-EXL3}"
 SERVED_NAME="${SERVED_NAME:-deepseek-ai/DeepSeek-V4.1-Flash-1017}"
-IMAGE="${IMAGE:-dsv41-flash-exl3-sm121:e21-perf6}"
+IMAGE="${IMAGE:-dsv41-flash-exl3-sm121:e22-perf7}"
 CONTAINER_NAME="${CONTAINER_NAME:-dsv41-flash-exl3}"
 PORT="${PORT:-8000}"
 API_GATEWAY="${API_GATEWAY:-1}"
@@ -27,7 +27,7 @@ MAX_MODEL_LEN="${MAX_MODEL_LEN:-500000}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-4}"
 UTIL="${UTIL:-0.75}"
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-fp8}"
-KV_CACHE_MEMORY="${KV_CACHE_MEMORY:-6442450944}"
+KV_CACHE_MEMORY="${KV_CACHE_MEMORY:-8589934592}"
 DSV41_KV_PACKED_GROUPS="${DSV41_KV_PACKED_GROUPS:-1}"
 BLOCK_SIZE="${BLOCK_SIZE:-64}"
 PREFIX_CACHE_RETENTION_INTERVAL="${PREFIX_CACHE_RETENTION_INTERVAL:-4096}"
@@ -89,7 +89,7 @@ DSV41_MOE_PREFILL_TC="${DSV41_MOE_PREFILL_TC:-1}"
 DSV41_MOE_PREFILL_BF16_OUT="${DSV41_MOE_PREFILL_BF16_OUT:-1}"
 DSV41_MOE_PREFILL_FP8="${DSV41_MOE_PREFILL_FP8:-1}"
 DSV41_MHC_PREFILL_FUSED="${DSV41_MHC_PREFILL_FUSED:-1}"
-DSV41_SHORT_PROMPT_GRAPH_SIZE="${DSV41_SHORT_PROMPT_GRAPH_SIZE:-32}"
+DSV41_SHORT_PROMPT_GRAPH_SIZE="${DSV41_SHORT_PROMPT_GRAPH_SIZE:-0}"
 DSV41_DECODER_REPLAY_ROWS="${DSV41_DECODER_REPLAY_ROWS:-2670}"
 DSV41_PREFIX_END_FALLBACK="${DSV41_PREFIX_END_FALLBACK:-1}"
 DSV41_PREFIX_REPLY_RETAIN="${DSV41_PREFIX_REPLY_RETAIN:-1}"
@@ -121,6 +121,53 @@ DSV41_POST_LOAD_TRIM="${DSV41_POST_LOAD_TRIM:-1}"
 VLLM_SPARSE_INDEXER_MAX_LOGITS_MB="${VLLM_SPARSE_INDEXER_MAX_LOGITS_MB:-256}"
 VLLM_MAX_STOP_STRINGS="${VLLM_MAX_STOP_STRINGS:-16}"
 # END generated
+SKIP_MM_PROFILING="${SKIP_MM_PROFILING:-1}"
+DSV41_FAST_LOAD="${DSV41_FAST_LOAD:-1}"
+DSV41_FAST_KV_PLANNER="${DSV41_FAST_KV_PLANNER:-1}"
+DSV41_BOOT_SELFTEST_CACHE="${DSV41_BOOT_SELFTEST_CACHE:-1}"
+DSV41_HEADLESS_INPROC="${DSV41_HEADLESS_INPROC:-1}"
+DSV41_POST_CAPTURE_TRIM="${DSV41_POST_CAPTURE_TRIM:-1}"
+DSV41_VISION_RANK0_ONLY="${DSV41_VISION_RANK0_ONLY:-1}"
+DSV41_VISION_LAZY_LOAD="${DSV41_VISION_LAZY_LOAD:-1}"
+DSV41_STARTUP_ZYGOTE="${DSV41_STARTUP_ZYGOTE:-1}"
+DSV41_DIRECT_LOADER="${DSV41_DIRECT_LOADER:-1}"
+DSV41_NVME_KV_OFFLOAD="${DSV41_NVME_KV_OFFLOAD:-0}"
+DSV41_NVME_KV_DIR="${DSV41_NVME_KV_DIR:-/cache/jit/dsv41-kv-slabs}"
+DSV41_NVME_KV_MAX_GB="${DSV41_NVME_KV_MAX_GB:-64}"
+DSV41_PREFILL_MXFP8_CUDNN="${DSV41_PREFILL_MXFP8_CUDNN:-1}"
+DSV41_PREFILL_WOA_CUDNN="${DSV41_PREFILL_WOA_CUDNN:-1}"
+DSV41_PREFILL_MXFP8_CUDNN_MIN_M="${DSV41_PREFILL_MXFP8_CUDNN_MIN_M:-512}"
+DSV41_PREFILL_MXFP8_PREWARM="${DSV41_PREFILL_MXFP8_PREWARM:-1}"
+DSV41_MLA_PREFILL_FUSED_F8="${DSV41_MLA_PREFILL_FUSED_F8:-1}"
+DSV41_MLA_PREFILL_FUSED_F8_MIN_M="${DSV41_MLA_PREFILL_FUSED_F8_MIN_M:-}"
+DSV41_ENGRAM_WKV_COLLAPSE="${DSV41_ENGRAM_WKV_COLLAPSE:-1}"
+DSV41_PREFILL_DSPARK_SLICE="${DSV41_PREFILL_DSPARK_SLICE:-1}"
+DSV41_PREFILL_DSPARK_SLICE_MIN_TOKENS="${DSV41_PREFILL_DSPARK_SLICE_MIN_TOKENS:-256}"
+DSV41_MOE_PREFILL_FUSE_SHARED="${DSV41_MOE_PREFILL_FUSE_SHARED:-1}"
+DSV41_ENGRAM_NATIVE_SHORT_DIRECT="${DSV41_ENGRAM_NATIVE_SHORT_DIRECT:-1}"
+DSV41_TTFT_EARLY_TOKEN0="${DSV41_TTFT_EARLY_TOKEN0:-1}"
+DSV41_DSPARK_LOCAL_TOPK="${DSV41_DSPARK_LOCAL_TOPK:-512}"
+DSV41_DSPARK_WKV_SLICE="${DSV41_DSPARK_WKV_SLICE:-1}"
+DSV41_DSPARK_FUSED_MARKOV="${DSV41_DSPARK_FUSED_MARKOV:-1}"
+DSV41_DSPARK_MARKOV_PARTS="${DSV41_DSPARK_MARKOV_PARTS:-16}"
+DSV41_DSPARK_BLOCK2="${DSV41_DSPARK_BLOCK2:-1}"
+DSV41_DSPARK_BLOCK2_TAU_B1="${DSV41_DSPARK_BLOCK2_TAU_B1:-0.80}"
+DSV41_DSPARK_BLOCK2_TAU_B2_TOK="${DSV41_DSPARK_BLOCK2_TAU_B2_TOK:-0.0}"
+DSV41_DSPARK_BLOCK2_ENTER_STREAK="${DSV41_DSPARK_BLOCK2_ENTER_STREAK:-2}"
+DSV41_DSPARK_BLOCK2_EXIT_MISSES="${DSV41_DSPARK_BLOCK2_EXIT_MISSES:-1}"
+DSV41_DSPARK_BLOCK2_ZERO_BACKOFF="${DSV41_DSPARK_BLOCK2_ZERO_BACKOFF:-2}"
+DSV41_DSPARK_BLOCK2_COOLDOWN="${DSV41_DSPARK_BLOCK2_COOLDOWN:-4}"
+DSV41_DSPARK_BLOCK2_DEPTH_BY_BATCH="${DSV41_DSPARK_BLOCK2_DEPTH_BY_BATCH:-1-2:4}"
+DSV41_MOE_PREP_FUSE_REMAP="${DSV41_MOE_PREP_FUSE_REMAP:-1}"
+DSV41_MHC_DET_FUSE_POST_LI="${DSV41_MHC_DET_FUSE_POST_LI:-1}"
+DSV41_SAM_DRAFT_EXT="${DSV41_SAM_DRAFT_EXT:-0}"
+DSV41_SAM_MAX_EXTRA="${DSV41_SAM_MAX_EXTRA:-10}"
+DSV41_SAM_MIN_MATCH="${DSV41_SAM_MIN_MATCH:-4}"
+DSV41_SAM_SPEC_FACTOR="${DSV41_SAM_SPEC_FACTOR:-1.0}"
+DSV41_SAM_PATTERN_WIN="${DSV41_SAM_PATTERN_WIN:-32}"
+DSV41_SAM_HYSTERESIS_MISS="${DSV41_SAM_HYSTERESIS_MISS:-3}"
+DSV41_SAM_COOLDOWN_STEPS="${DSV41_SAM_COOLDOWN_STEPS:-2}"
+WORKER_CPUSET="${WORKER_CPUSET:-}"
 HF_HOME_IN_CONTAINER="/cache/huggingface"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PATCH_DIR="${DSV41_PATCH_DIR:-$SCRIPT_DIR/docker/patch}"
@@ -285,6 +332,53 @@ FORWARD_ENVS=(
   DSV41_ENGRAM_TOKMAP_CACHE=
   DSV41_APISERVER_PREWARM=
   DSV41_POST_LOAD_TRIM=
+  DSV41_FAST_LOAD=
+  DSV41_FAST_KV_PLANNER=
+  DSV41_BOOT_SELFTEST_CACHE=
+  DSV41_IMAGE_ID=
+  DSV41_SERVE_MODEL=
+  DSV41_HEADLESS_INPROC=
+  DSV41_POST_CAPTURE_TRIM=
+  DSV41_VISION_RANK0_ONLY=
+  DSV41_VISION_LAZY_LOAD=
+  DSV41_STARTUP_ZYGOTE=
+  DSV41_DIRECT_LOADER=
+  DSV41_NVME_KV_OFFLOAD=
+  DSV41_NVME_KV_DIR=
+  DSV41_NVME_KV_MAX_GB=
+  DSV41_PREFILL_MXFP8_CUDNN=
+  DSV41_PREFILL_WOA_CUDNN=
+  DSV41_PREFILL_MXFP8_CUDNN_MIN_M=
+  DSV41_PREFILL_MXFP8_PREWARM=
+  DSV41_MLA_PREFILL_FUSED_F8=
+  DSV41_MLA_PREFILL_FUSED_F8_MIN_M=
+  DSV41_ENGRAM_WKV_COLLAPSE=
+  DSV41_PREFILL_DSPARK_SLICE=
+  DSV41_PREFILL_DSPARK_SLICE_MIN_TOKENS=
+  DSV41_MOE_PREFILL_FUSE_SHARED=
+  DSV41_ENGRAM_NATIVE_SHORT_DIRECT=
+  DSV41_TTFT_EARLY_TOKEN0=
+  DSV41_DSPARK_LOCAL_TOPK=
+  DSV41_DSPARK_WKV_SLICE=
+  DSV41_DSPARK_FUSED_MARKOV=
+  DSV41_DSPARK_MARKOV_PARTS=
+  DSV41_DSPARK_BLOCK2=
+  DSV41_DSPARK_BLOCK2_TAU_B1=
+  DSV41_DSPARK_BLOCK2_TAU_B2_TOK=
+  DSV41_DSPARK_BLOCK2_ENTER_STREAK=
+  DSV41_DSPARK_BLOCK2_EXIT_MISSES=
+  DSV41_DSPARK_BLOCK2_ZERO_BACKOFF=
+  DSV41_DSPARK_BLOCK2_COOLDOWN=
+  DSV41_DSPARK_BLOCK2_DEPTH_BY_BATCH=
+  DSV41_MOE_PREP_FUSE_REMAP=
+  DSV41_MHC_DET_FUSE_POST_LI=
+  DSV41_SAM_DRAFT_EXT=
+  DSV41_SAM_MAX_EXTRA=
+  DSV41_SAM_MIN_MATCH=
+  DSV41_SAM_SPEC_FACTOR=
+  DSV41_SAM_PATTERN_WIN=
+  DSV41_SAM_HYSTERESIS_MISS=
+  DSV41_SAM_COOLDOWN_STEPS=
 )
 for fwd in "${FORWARD_ENVS[@]}"; do
   fwd_name="${fwd%%=*}"
@@ -353,7 +447,7 @@ if [[ "$NUM_SPECULATIVE_TOKENS_PER_BATCH" == 0 ]]; then NUM_SPECULATIVE_TOKENS_P
 spec_tier_k=()
 if [[ -n "$NUM_SPECULATIVE_TOKENS_PER_BATCH" ]]; then
   tiers_refuse() {
-    echo "NUM_SPECULATIVE_TOKENS_PER_BATCH=$NUM_SPECULATIVE_TOKENS_PER_BATCH: $1. Want lo-hi:k (or n:k) tiers joined by commas, from batch size 1 to MAX_NUM_SEQS=$MAX_NUM_SEQS with no gap or overlap, each k an integer 1..5 (DSpark block size 5), e.g. 1-2:5,3-4:3; 0 = one k (NUM_SPECULATIVE_TOKENS)." >&2
+    echo "NUM_SPECULATIVE_TOKENS_PER_BATCH=$NUM_SPECULATIVE_TOKENS_PER_BATCH: $1. Want lo-hi:k (or n:k) tiers joined by commas, from batch size 1 to MAX_NUM_SEQS=$MAX_NUM_SEQS with no gap or overlap, each k a positive integer, e.g. 1-2:5,3-4:3; 0 = one k (NUM_SPECULATIVE_TOKENS)." >&2
     exit 1
   }
   [[ "$SPEC" == dspark ]] || tiers_refuse "needs SPEC=dspark"
@@ -363,7 +457,7 @@ if [[ -n "$NUM_SPECULATIVE_TOKENS_PER_BATCH" ]]; then
   spec_kmax=0
   IFS=',' read -r -a spec_tiers <<<"${NUM_SPECULATIVE_TOKENS_PER_BATCH// /}"
   for tier in "${spec_tiers[@]}"; do
-    [[ "$tier" =~ ^([1-9][0-9]*)(-([1-9][0-9]*))?:([1-5])$ ]] || tiers_refuse "malformed tier '$tier'"
+    [[ "$tier" =~ ^([1-9][0-9]*)(-([1-9][0-9]*))?:([1-9][0-9]*)$ ]] || tiers_refuse "malformed tier '$tier'"
     lo="${BASH_REMATCH[1]}" hi="${BASH_REMATCH[3]:-${BASH_REMATCH[1]}}" k="${BASH_REMATCH[4]}"
     ((lo == spec_next && hi >= lo)) || tiers_refuse "tier '$tier' should start at batch size $spec_next"
     ((hi <= MAX_NUM_SEQS)) || tiers_refuse "tier '$tier' runs past MAX_NUM_SEQS=$MAX_NUM_SEQS"
@@ -404,8 +498,8 @@ if [[ "$MAX_MODEL_LEN" -gt 1048576 && "$FORCE_UNSAFE_CTX" != 1 ]]; then
   echo "fp8 KV pin cannot hold --max-model-len $MAX_MODEL_LEN. Native window is 1048576. FORCE_UNSAFE_CTX=1 overrides." >&2
   exit 1
 fi
-if [[ "$MAX_NUM_SEQS" -gt 4 && "$FORCE_UNSAFE_CTX" != 1 ]]; then
-  echo "MAX_NUM_SEQS=$MAX_NUM_SEQS exceeds 4 on this pin. The 3.875 GiB KV pool is sized for 4 sessions of ~500K tokens with packed KV groups (DSV41_KV_PACKED_GROUPS=1). FORCE_UNSAFE_CTX=1 overrides." >&2
+if [[ ! "$MAX_NUM_SEQS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "MAX_NUM_SEQS=$MAX_NUM_SEQS must be a positive integer." >&2
   exit 1
 fi
 # Physical UMA KV guard: total usable RAM minus ~100 GiB (97.7 GiB weights + OS/runtime floor).
@@ -417,8 +511,8 @@ if [[ "$KV_CACHE_MEMORY" -gt "$max_phys_kv_bytes" && "$FORCE_UNSAFE_CTX" != 1 ]]
   echo "KV_CACHE_MEMORY=$KV_CACHE_MEMORY exceeds physical UMA headroom (${max_phys_kv_bytes} B after ~100 GiB weights and OS floor). FORCE_UNSAFE_CTX=1 overrides." >&2
   exit 1
 fi
-if [[ "$SPEC" == dspark && ! "$NUM_SPECULATIVE_TOKENS" =~ ^[1-5]$ && "$FORCE_UNSAFE_CTX" != 1 ]]; then
-  echo "NUM_SPECULATIVE_TOKENS=$NUM_SPECULATIVE_TOKENS must be an integer 1..5 (DSpark block size 5). Sept pack E6: k=10 collapsed L.A.I.L to 12.1 vs 22.6. FORCE_UNSAFE_CTX=1 overrides." >&2
+if [[ "$SPEC" == dspark && ! "$NUM_SPECULATIVE_TOKENS" =~ ^[1-9][0-9]*$ && "$FORCE_UNSAFE_CTX" != 1 ]]; then
+  echo "NUM_SPECULATIVE_TOKENS=$NUM_SPECULATIVE_TOKENS must be a positive integer. FORCE_UNSAFE_CTX=1 overrides." >&2
   exit 1
 fi
 case "$AUDIT" in
@@ -526,7 +620,11 @@ ensure_image() {
   log "Ensuring image $IMAGE"
   if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     if [[ "${AUTO_BUILD_IMAGE:-1}" == "1" && "${ROLE:-}" != "worker" && -f "$SCRIPT_DIR/docker/Dockerfile" ]]; then
-      if [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e21-perf6" && -f "$SCRIPT_DIR/docker/Dockerfile.e21" ]] \
+      if [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e22-perf7" && -f "$SCRIPT_DIR/docker/Dockerfile.e22" ]] \
+        && docker image inspect "dsv41-flash-exl3-sm121:e21-perf6" >/dev/null 2>&1; then
+        log "Building $IMAGE (layered on e21-perf6 via docker/Dockerfile.e22)"
+        docker build --memory 24g --memory-swap 24g -f "$SCRIPT_DIR/docker/Dockerfile.e22" -t "$IMAGE" "$SCRIPT_DIR/docker"
+      elif [[ "$IMAGE" == "dsv41-flash-exl3-sm121:e21-perf6" && -f "$SCRIPT_DIR/docker/Dockerfile.e21" ]] \
         && docker image inspect "dsv41-flash-exl3-sm121:e20-perf5" >/dev/null 2>&1; then
         log "Building $IMAGE (layered on e20-perf5 via docker/Dockerfile.e21)"
         docker build --memory 24g --memory-swap 24g -f "$SCRIPT_DIR/docker/Dockerfile.e21" -t "$IMAGE" "$SCRIPT_DIR/docker"
@@ -679,8 +777,13 @@ start_local() {
   refuse_foreign_serve
   maybe_drop_caches
   stop_local
-  ensure_image
-  ensure_weights
+  if [[ "${SKIP_LOCAL_PREFLIGHT:-0}" != "1" ]]; then
+    ensure_image
+    ensure_weights
+  elif [[ -z "${SNAPSHOT_IN_CONTAINER:-}" ]]; then
+    SNAPSHOT="$(resolve_snapshot)"
+    SNAPSHOT_IN_CONTAINER="$(snapshot_in_container "$SNAPSHOT")"
+  fi
 
   local serve_model
   serve_model="$(resolve_model)"
@@ -696,6 +799,8 @@ start_local() {
   local env_args=(
     -e "HF_HOME=$HF_HOME_IN_CONTAINER"
     -e "HF_HUB_OFFLINE=1"
+    -e "DSV41_IMAGE_ID=$img_id"
+    -e "DSV41_SERVE_MODEL=$serve_model"
     -e "TRITON_CACHE_DIR=/cache/jit/triton"
     -e "VLLM_CACHE_ROOT=/cache/jit/vllm"
     -e "FLASHINFER_WORKSPACE_BASE=/cache/jit/flashinfer"
@@ -766,6 +871,10 @@ start_local() {
   if [[ -n "${DSV41_PM_QOS_US:-}" && "$DSV41_PM_QOS_US" != 0 ]]; then
     qos_args+=(--device /dev/cpu_dma_latency)
   fi
+  local cpuset_args=()
+  if [[ "$rank" != "0" && -n "${WORKER_CPUSET:-}" ]]; then
+    cpuset_args+=(--cpuset-cpus "$WORKER_CPUSET")
+  fi
 
   local vol_args=(
     -v "${HF_CACHE}:${HF_HOME_IN_CONTAINER}"
@@ -792,12 +901,22 @@ start_local() {
   local lm_args=()
   if [[ "$LANGUAGE_MODEL_ONLY" == "1" ]]; then
     lm_args+=(--language-model-only)
-  elif [[ -n "${MM_ENCODER_TP_MODE:-}" ]]; then
-    lm_args+=(--mm-encoder-tp-mode "$MM_ENCODER_TP_MODE")
+  else
+    if [[ -n "${MM_ENCODER_TP_MODE:-}" ]]; then
+      lm_args+=(--mm-encoder-tp-mode "$MM_ENCODER_TP_MODE")
+    fi
+    if [[ "${SKIP_MM_PROFILING:-1}" == "1" ]]; then
+      lm_args+=(--skip-mm-profiling)
+    fi
   fi
   # vLLM mirrors the MM processor cache in the API server and EngineCore (default 4 GiB each).
-  if [[ "$LANGUAGE_MODEL_ONLY" != "1" && -n "${MM_PROCESSOR_CACHE_GB:-}" ]]; then
-    lm_args+=(--mm-processor-cache-gb "$MM_PROCESSOR_CACHE_GB")
+  # Headless worker (rank != 0) runs no API/MM processor, so pin its MM processor cache to 0.
+  if [[ "$LANGUAGE_MODEL_ONLY" != "1" ]]; then
+    if [[ "$rank" != "0" ]]; then
+      lm_args+=(--mm-processor-cache-gb 0)
+    elif [[ -n "${MM_PROCESSOR_CACHE_GB:-}" ]]; then
+      lm_args+=(--mm-processor-cache-gb "$MM_PROCESSOR_CACHE_GB")
+    fi
   fi
   # Sliding-window prefix-cache checkpoints every N tokens (vLLM default 0: replay boundary only).
   local cache_args=()
@@ -821,6 +940,7 @@ start_local() {
     --shm-size 32g \
     --device /dev/infiniband \
     "${qos_args[@]}" \
+    "${cpuset_args[@]}" \
     --cap-add IPC_LOCK \
     --ulimit memlock=-1:-1 \
     "${vol_args[@]}" \
@@ -870,7 +990,39 @@ WORKER_LOG=""
 # vLLM serve.py logs this when the headless rank starts connecting to HEAD_IP:MASTER_PORT.
 WORKER_LAUNCH_MARK="headless multiproc executor"
 
-worker_ssh() { ssh -o BatchMode=yes -o ConnectTimeout=5 "$WORKER_HOST" "$@"; }
+SSH_MUX_SOCK=""
+SSH_MUX_OPTS=(-o BatchMode=yes -o ConnectTimeout=5)
+
+init_ssh_mux() {
+  local safe_host="${WORKER_HOST//[^a-zA-Z0-9._-]/_}"
+  safe_host="${safe_host:0:32}"
+  # Keep ControlPath well under Linux UNIX_PATH_MAX (108 bytes).
+  SSH_MUX_SOCK="/tmp/dsv41-ssh-${USER:-u}-${safe_host}-$$.sock"
+  SSH_MUX_OPTS=(
+    -o BatchMode=yes
+    -o ConnectTimeout=5
+    -o ControlMaster=auto
+    -o "ControlPath=$SSH_MUX_SOCK"
+    -o ControlPersist=120
+  )
+}
+
+close_ssh_mux() {
+  if [[ -n "${SSH_MUX_SOCK:-}" && -S "$SSH_MUX_SOCK" ]]; then
+    ssh -o "ControlPath=$SSH_MUX_SOCK" -O exit "$WORKER_HOST" >/dev/null 2>&1 || true
+    rm -f "$SSH_MUX_SOCK" 2>/dev/null || true
+  fi
+}
+
+worker_ssh() { ssh "${SSH_MUX_OPTS[@]}" "$WORKER_HOST" "$@"; }
+
+local_patch_sha() {
+  if [[ ! -d "$PATCH_DIR" ]]; then
+    echo "none"
+    return 0
+  fi
+  (cd "$PATCH_DIR" && find . -type f ! -path '*/__pycache__/*' ! -name '*.pyc' ! -name '.*' | LC_ALL=C sort | xargs -r sha256sum | sha256sum | awk '{print $1}')
+}
 
 # 0 = running, 1 = not running, 2 = unknown (ssh or docker failed).
 worker_state() {
@@ -930,6 +1082,7 @@ cleanup_worker_on_failure() {
       remove_local_with_logs "$GATEWAY_CONTAINER_NAME" gateway
     fi
   fi
+  close_ssh_mux
   exit "$rc"
 }
 
@@ -1096,8 +1249,11 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
   refuse_foreign_serve
   remove_orphan_gateway
   refuse_busy_port
+  HEAD_PREFLIGHT_DONE=0
   if [[ "$NNODES" -gt 1 ]]; then
-    if ! command -v ssh >/dev/null 2>&1 || ! ssh -o BatchMode=yes -o ConnectTimeout=5 "$WORKER_HOST" true >/dev/null 2>&1; then
+    init_ssh_mux
+    if ! command -v ssh >/dev/null 2>&1 || ! worker_ssh true >/dev/null 2>&1; then
+      close_ssh_mux
       echo "Cannot SSH to $WORKER_HOST. Refusing to start a TP=$TP head rank alone (NNODES=$NNODES)." >&2
       exit 1
     fi
@@ -1109,7 +1265,7 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
       COMPILATION_CONFIG MAX_NUM_BATCHED_TOKENS FORCE_UNSAFE_CTX FORCE_UNSAFE_ENGRAM
       FORCE_UNSAFE_QUANT LOAD_FORMAT QUANTIZATION SNAPSHOT_SHA HF_CACHE MODEL EXTRA_ARGS
       MM_PROCESSOR_CACHE_GB PREFIX_CACHE_RETENTION_INTERVAL API_GATEWAY VLLM_PORT DROP_HOST_CACHES
-      DSV41_SHORT_PROMPT_GRAPH_SIZE
+      DSV41_SHORT_PROMPT_GRAPH_SIZE SKIP_MM_PROFILING WORKER_CPUSET
     )
     worker_env="ROLE=worker ORCHESTRATE=0 DSV41_PATCH_DIR=\$HOME/$WORKER_PATCH_DIR"
     for name in "${worker_config[@]}" "${FORWARD_ENVS[@]%%=*}"; do
@@ -1122,34 +1278,48 @@ if [[ "$ORCHESTRATE" == "auto" && "$ROLE" == "head" ]]; then
     ensure_image
     ensure_weights
     ensure_gateway
-    if [[ "${AUTO_BUILD_IMAGE:-1}" == "1" ]] && ! ssh -o BatchMode=yes "$WORKER_HOST" docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    HEAD_PREFLIGHT_DONE=1
+    local_run_sha="$(sha256sum "$0" | awk '{print $1}')"
+    patch_sha="$(local_patch_sha)"
+    remote_probe="$(worker_ssh "img=0; docker image inspect $(printf '%q' "$IMAGE") >/dev/null 2>&1 && img=1; r=\$(sha256sum /tmp/dsv41-exl3-run.sh 2>/dev/null | awk '{print \$1}'); p=\$(cat ~/$WORKER_PATCH_DIR/.patch_sha 2>/dev/null || true); printf '%s %s %s\n' \"\$img\" \"\${r:-none}\" \"\${p:-none}\"" 2>/dev/null || echo "0 none none")"
+    read -r remote_has_img remote_run_sha remote_patch_sha <<<"$remote_probe"
+    if [[ "${AUTO_BUILD_IMAGE:-1}" == "1" && "$remote_has_img" != "1" ]]; then
       log "Syncing $IMAGE to $WORKER_HOST (first run only)"
-      docker save "$IMAGE" | ssh "$WORKER_HOST" docker load
+      docker save "$IMAGE" | worker_ssh docker load
     fi
-    scp -q "$0" "${WORKER_HOST}:/tmp/dsv41-exl3-run.sh"
+    if [[ "$remote_run_sha" != "$local_run_sha" ]]; then
+      scp "${SSH_MUX_OPTS[@]}" -q "$0" "${WORKER_HOST}:/tmp/dsv41-exl3-run.sh"
+    fi
     log "Preflight $WORKER_HOST"
-    if ! ssh "$WORKER_HOST" "$worker_env PREFLIGHT_ONLY=1 bash /tmp/dsv41-exl3-run.sh"; then
+    if ! worker_ssh "$worker_env PREFLIGHT_ONLY=1 bash /tmp/dsv41-exl3-run.sh"; then
+      close_ssh_mux
       echo "Preflight failed on $WORKER_HOST. No container was started." >&2
       exit 1
     fi
     mkdir -p "$RUN_STATE"
     printf '%s\n' "$WORKER_HOST" >"$RUN_STATE/worker_host"
-    ssh "$WORKER_HOST" "rm -rf ~/$WORKER_PATCH_DIR && mkdir -p ~/.cache"
-    scp -q -r "$PATCH_DIR" "${WORKER_HOST}:$WORKER_PATCH_DIR"
+    if [[ "$remote_patch_sha" != "$patch_sha" || "$patch_sha" == "none" ]]; then
+      worker_ssh "rm -rf ~/$WORKER_PATCH_DIR && mkdir -p ~/.cache"
+      scp "${SSH_MUX_OPTS[@]}" -q -r "$PATCH_DIR" "${WORKER_HOST}:$WORKER_PATCH_DIR"
+      worker_ssh "printf '%s\n' $(printf '%q' "$patch_sha") > ~/$WORKER_PATCH_DIR/.patch_sha"
+    else
+      log "Worker patches unchanged (sha=${patch_sha:0:12}); skipping scp"
+    fi
     trap cleanup_worker_on_failure EXIT
-    trap 'trap - EXIT; echo "Interrupted. Containers keep loading; ./stop.sh stops both ranks." >&2; exit 130' INT
+    trap 'trap - EXIT; close_ssh_mux; echo "Interrupted. Containers keep loading; ./stop.sh stops both ranks." >&2; exit 130' INT
     WORKER_STARTED=1
     log "Starting worker on $WORKER_HOST first"
-    ssh "$WORKER_HOST" "$worker_env bash /tmp/dsv41-exl3-run.sh"
+    worker_ssh "$worker_env SKIP_LOCAL_PREFLIGHT=1 bash /tmp/dsv41-exl3-run.sh"
     wait_worker_launch
   fi
   HEAD_STARTED=1
-  start_local 0
+  SKIP_LOCAL_PREFLIGHT="$HEAD_PREFLIGHT_DONE" start_local 0
   start_gateway_bg
   wait_ready "$VLLM_API_PORT" "$CONTAINER_NAME" 3600
   start_gateway
   trap - EXIT INT
   audit_engagement
+  close_ssh_mux
   warmup
   log "Stop with: ./stop.sh"
 elif [[ "$ROLE" == "worker" ]]; then

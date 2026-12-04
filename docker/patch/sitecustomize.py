@@ -21,9 +21,10 @@ def _dsv41_is_mp_helper() -> bool:
         cmd = open("/proc/self/cmdline", "rb").read()
     except OSError:
         return False
+    if b"multiprocessing.forkserver" in cmd:
+        return (os.environ.get("DSV41_STARTUP_ZYGOTE", "0") or "0") != "1"
     return (
         b"multiprocessing.resource_tracker" in cmd
-        or b"multiprocessing.forkserver" in cmd
         or b"humming.utils.nvrtc" in cmd
         or b"humming.ops.utils" in cmd
     )
@@ -36,6 +37,22 @@ if not _SKIP_MP_HELPER:
         os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
     elif os.environ.get("NCCL_GRAPH_MIXING_SUPPORT") == "0":
         os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "1"
+    # Content-addressed boot self-test cache (pure stdlib, ~5 ms; must run before patches read *_VERIFY).
+    if (os.environ.get("DSV41_BOOT_SELFTEST_CACHE", "0") or "0") == "1":
+        try:
+            import startup_boot_cache as _dsv41_bc
+
+            _dsv41_bc.apply_env_overrides()
+        except Exception as _bc_err:
+            print(f"dsv41: boot self-test cache init warn: {_bc_err!r}", file=sys.stderr, flush=True)
+    # Wave 2 Startup Track B1: CUDA-clean forkserver zygote on head (pure stdlib, non-blocking).
+    if (os.environ.get("DSV41_STARTUP_ZYGOTE", "0") or "0") == "1":
+        try:
+            import startup_zygote as _dsv41_zg
+
+            _dsv41_zg.arm_early()
+        except Exception as _zg_err:
+            print(f"dsv41: startup zygote init warn: {_zg_err!r}", file=sys.stderr, flush=True)
 
 
 class _PostImportHook:
@@ -509,11 +526,21 @@ if not _SKIP_MP_HELPER:
 
         _os_fat_x._exit(1)
 
-# Load vLLM general plugins lazily once vllm.config.model finishes importing
+# Load vLLM general plugins lazily once vllm.config finishes importing
 # (avoids circular ImportError inside vllm_exl3.exl3 when triggered mid-import
-# of vllm.model_executor.layers.quantization, and avoids importing torch/vllm_exl3
-# in bare python3 subprocesses).
+# of vllm.model_executor.layers.quantization or vllm.v1.engine, and avoids
+# importing torch/vllm_exl3 in bare python3 subprocesses).
 def _p_load_general_plugins():
+    eng_mod = sys.modules.get("vllm.v1.engine")
+    if eng_mod is not None and not hasattr(eng_mod, "EngineCoreEvent"):
+        if "vllm.v1.engine.core" not in sys.modules:
+            _on_import(
+                "vllm.v1.engine.core",
+                "load_general_plugins_deferred",
+                _p_load_general_plugins,
+            )
+        return "deferred (vllm.v1.engine initializing)"
+
     from vllm.plugins import load_general_plugins
 
     load_general_plugins()
@@ -525,7 +552,13 @@ _on_import("vllm.config", "load_general_plugins", _p_load_general_plugins)
 # quant_config.weight_block_size == [32, 32]. Exl3Config keeps that field
 # inside non_routed_quantization, so copy it onto the config object.
 def _p_exl3_weight_block_size():
-    from vllm_exl3.exl3 import Exl3Config
+    import vllm_exl3.exl3 as _exl3_mod
+
+    if not getattr(_exl3_mod, "_VLLM_AVAILABLE", False):
+        raise RuntimeError(
+            "vllm_exl3.exl3 loaded with _VLLM_AVAILABLE=False (circular import stub)"
+        )
+    Exl3Config = _exl3_mod.Exl3Config
 
     _exl3_from_config = Exl3Config.from_config.__func__
 
@@ -1751,3 +1784,302 @@ def _p_post_load_trim():
 
 
 _on_import("vllm.v1.worker.gpu_worker", "post_load_trim", _p_post_load_trim)
+
+
+# Perf7 Track A1: O(1) routed-expert load_weights + zero-sync EXL3 post-load & lazy inners.
+def _p_startup_fast_load_model():
+    import startup_fast_load
+
+    state = startup_fast_load.install_model_load_weights()
+    if state == "off":
+        raise _PatchSkip(f"{startup_fast_load.ENV_FLAG}=0")
+    return state
+
+
+def _p_startup_fast_load_exl3():
+    import startup_fast_load
+
+    state = startup_fast_load.install_exl3_fast_load()
+    if state == "off":
+        raise _PatchSkip(f"{startup_fast_load.ENV_FLAG}=0")
+    return state
+
+
+_on_import("vllm.models.deepseek_v4_1.nvidia.model", "startup_fast_load_model", _p_startup_fast_load_model)
+_on_import("vllm_exl3.exl3", "startup_fast_load_exl3", _p_startup_fast_load_exl3)
+
+
+# Perf7 Track A2: Memoized KV packed-groups planner (kills 6.80s EngineCore stall).
+def _p_startup_kv_planner_fast():
+    import startup_kv_planner_fast
+
+    state = startup_kv_planner_fast.install()
+    if state == "off":
+        raise _PatchSkip(f"{startup_kv_planner_fast.ENV_FLAG}=0")
+    return state
+
+
+_on_import("vllm.v1.core.kv_cache_utils", "startup_kv_planner_fast", _p_startup_kv_planner_fast)
+
+
+# Perf7 Track A2: Commit boot self-test cache sentinel after capture_model succeeds.
+def _p_startup_boot_cache_commit():
+    import startup_boot_cache
+
+    state = startup_boot_cache.install_worker_commit_hook()
+    if state == "off":
+        raise _PatchSkip(f"{startup_boot_cache.ENV_FLAG}=0")
+    return state
+
+
+_on_import("vllm.v1.worker.gpu_worker", "startup_boot_cache_commit", _p_startup_boot_cache_commit)
+
+
+# Perf7 Track A3(a): Direct in-process headless worker (kills spark2 1.12 GiB dead pid=1) + post-capture trim.
+def _p_uma_headless_inproc():
+    import uma_headless_exec
+
+    state = uma_headless_exec.install_headless_inproc()
+    if state == "off":
+        raise _PatchSkip(f"{uma_headless_exec.ENV_INPROC}=0")
+    return state
+
+
+def _p_uma_post_capture_trim():
+    import uma_headless_exec
+
+    state = uma_headless_exec.install_post_capture_trim()
+    if state == "off":
+        raise _PatchSkip(f"{uma_headless_exec.ENV_TRIM}=0")
+    return state
+
+
+_on_import("vllm.v1.executor.multiproc_executor", "uma_headless_inproc", _p_uma_headless_inproc)
+_on_import("vllm.v1.worker.gpu_worker", "uma_post_capture_trim", _p_uma_post_capture_trim)
+
+
+# Perf7 Track B2a: Rank-0-only resident Vision + RoCE embedding broadcast (-925.55 MiB on spark2).
+def _p_vision_rank0_only():
+    import vision_rank0_only
+
+    state = vision_rank0_only.install()
+    if state == "off":
+        raise _PatchSkip(f"{vision_rank0_only.ENV_FLAG}=0 or MM_ENCODER_TP_MODE!=data")
+    return state
+
+
+_on_import("vllm.models.deepseek_v4_1.nvidia.vl_model", "vision_rank0_only", _p_vision_rank0_only)
+
+
+# Perf7 Prefill/TTFT Track A1: dense mm_mxfp8(backend="cudnn") + wo_a 4x mm_mxfp8_cudnn.
+def _p_prefill_mxfp8_cudnn_dense():
+    import prefill_mxfp8_cudnn
+
+    if not prefill_mxfp8_cudnn.enabled():
+        raise _PatchSkip(f"{prefill_mxfp8_cudnn.ENV}=0")
+    return prefill_mxfp8_cudnn.install_dense()
+
+
+def _p_prefill_mxfp8_cudnn_woa():
+    import prefill_mxfp8_cudnn
+
+    if not prefill_mxfp8_cudnn.woa_enabled():
+        raise _PatchSkip(f"{prefill_mxfp8_cudnn.ENV_WOA}=0")
+    return prefill_mxfp8_cudnn.install_woa()
+
+
+_on_import("vllm.model_executor.kernels.linear.mxfp8.flashinfer", "prefill_mxfp8_cudnn_dense", _p_prefill_mxfp8_cudnn_dense)
+_on_import("vllm.models.deepseek_v4.nvidia.ops.o_proj", "prefill_mxfp8_cudnn_woa", _p_prefill_mxfp8_cudnn_woa)
+_on_import("vllm.models.deepseek_v4_1.nvidia.flashinfer_sparse", "prefill_mxfp8_cudnn_woa_rebind_sparse", _p_prefill_mxfp8_cudnn_woa)
+_on_import("vllm.models.deepseek_v4_1.nvidia.flashmla", "prefill_mxfp8_cudnn_woa_rebind_mla", _p_prefill_mxfp8_cudnn_woa)
+_on_import("vllm.models.deepseek_v4.nvidia.flashinfer_sparse", "prefill_mxfp8_cudnn_woa_rebind_v4_sparse", _p_prefill_mxfp8_cudnn_woa)
+_on_import("vllm.models.deepseek_v4.nvidia.flashmla", "prefill_mxfp8_cudnn_woa_rebind_v4_mla", _p_prefill_mxfp8_cudnn_woa)
+
+
+# Perf7 Prefill Track A2: DSpark SWA context-KV slicing + intermediate-chunk draft skip.
+def _p_prefill_dspark_slice():
+    import prefill_dspark_slice
+
+    if not prefill_dspark_slice.enabled():
+        raise _PatchSkip(f"{prefill_dspark_slice.ENV}=0")
+    return prefill_dspark_slice.install()
+
+
+_on_import("vllm.v1.worker.gpu.spec_decode.dflash.speculator", "prefill_dspark_slice", _p_prefill_dspark_slice)
+
+
+# Perf7 TTFT Track B2: Early Token-0 AsyncOutput flush ahead of DSpark propose + <block_size terminal skip.
+def _p_ttft_early_token0():
+    import ttft_early_token0
+
+    if not ttft_early_token0.enabled():
+        raise _PatchSkip(f"{ttft_early_token0.ENV}=0")
+    return ttft_early_token0.install()
+
+
+_on_import("vllm.v1.worker.gpu.model_runner", "ttft_early_token0", _p_ttft_early_token0)
+
+
+# Perf7 Decode Track A2: DSpark local top-k AllGather + 1-kernel fused Markov/argmax/confidence + zero-copy wkv slice.
+def _p_dspark_fast_draft_topk():
+    import dspark_fast_draft
+
+    if dspark_fast_draft.local_topk_from_env() <= 0:
+        raise _PatchSkip("DSV41_DSPARK_LOCAL_TOPK is 0")
+    return dspark_fast_draft.install_local_topk()
+
+
+def _p_dspark_fast_draft_wkv():
+    import dspark_fast_draft
+
+    if not dspark_fast_draft.wkv_slice_from_env():
+        raise _PatchSkip("DSV41_DSPARK_WKV_SLICE is not 1")
+    return dspark_fast_draft.install_wkv_slice()
+
+
+_on_import("vllm.v1.worker.gpu.spec_decode.dspark.speculator", "dspark_fast_draft_topk", _p_dspark_fast_draft_topk)
+_on_import("vllm.models.deepseek_v4_1.nvidia.dspark", "dspark_fast_draft_wkv", _p_dspark_fast_draft_wkv)
+
+
+# Perf7 Decode Track B2: Causal SAM draft extension past k=5 (default off until live qualified).
+def _p_sam_draft_ext_sched():
+    import sam_draft_ext
+
+    if not sam_draft_ext.config_from_env().enabled:
+        raise _PatchSkip("DSV41_SAM_DRAFT_EXT is not 1")
+    return sam_draft_ext.install_scheduler()
+
+
+def _p_sam_draft_ext_worker():
+    import sam_draft_ext
+
+    if not sam_draft_ext.config_from_env().enabled:
+        raise _PatchSkip("DSV41_SAM_DRAFT_EXT is not 1")
+    return sam_draft_ext.install_worker()
+
+
+_on_import("vllm.v1.core.sched.scheduler", "sam_draft_ext_sched", _p_sam_draft_ext_sched)
+_on_import("vllm.v1.worker.gpu.model_runner", "sam_draft_ext_worker", _p_sam_draft_ext_worker)
+
+
+# Perf7 Wave 2 Startup Track B1: CUDA-clean Zygote CoW fork/forkserver hooks.
+def _p_startup_zygote_mp():
+    import startup_zygote
+
+    state = startup_zygote.install_mp_context_hook()
+    if state in ("off", "disarmed"):
+        raise _PatchSkip(f"{startup_zygote.ENV_FLAG}={state}")
+    return state
+
+
+def _p_startup_zygote_engine_utils():
+    import startup_zygote
+
+    state = startup_zygote.install_engine_utils_hook()
+    if state in ("off", "disarmed"):
+        raise _PatchSkip(f"{startup_zygote.ENV_FLAG}={state}")
+    return state
+
+
+def _p_startup_zygote_multiproc():
+    import startup_zygote
+
+    state = startup_zygote.install_multiproc_executor_hook()
+    if state in ("off", "disarmed"):
+        raise _PatchSkip(f"{startup_zygote.ENV_FLAG}={state}")
+    return state
+
+
+_on_import("vllm.utils.system_utils", "startup_zygote_mp", _p_startup_zygote_mp)
+_on_import("vllm.v1.engine.utils", "startup_zygote_engine_utils", _p_startup_zygote_engine_utils)
+_on_import("vllm.v1.executor.multiproc_executor", "startup_zygote_multiproc", _p_startup_zygote_multiproc)
+
+
+# Perf7 Wave 2 Startup Track A2: Skip redundant boot GPU self-tests on verified cache hits.
+def _make_boot_cache_skip(target_mod: str):
+    def _body():
+        import startup_boot_cache
+
+        if not startup_boot_cache.is_cache_hit():
+            raise _PatchSkip("boot self-test cache miss or off")
+        mod = sys.modules.get(target_mod)
+        if mod is None:
+            raise _PatchSkip(f"{target_mod} not loaded")
+        return startup_boot_cache.apply_module_cache_hit(target_mod, mod)
+
+    return _body
+
+
+for _bc_mod in (
+    "dense_gemv",
+    "mhc_det",
+    "engram_wkv_tp",
+    "dspark_fast_draft",
+    "prefill_mxfp8_cudnn",
+):
+    _on_import(_bc_mod, f"startup_boot_cache_{_bc_mod}", _make_boot_cache_skip(_bc_mod))
+
+
+# Perf7 Wave 2 KV Track B3: Opt-in O_DIRECT NVMe KV slab connector (HMA multi-group, default off).
+def _p_nvme_kv_odirect_connector():
+    import nvme_kv_odirect_connector
+
+    state = nvme_kv_odirect_connector.install()
+    if state == "off":
+        raise _PatchSkip(f"{nvme_kv_odirect_connector.ENV_FLAG}=0")
+    return state
+
+
+_on_import(
+    "vllm.distributed.kv_transfer.kv_connector.factory",
+    "nvme_kv_odirect_connector",
+    _p_nvme_kv_odirect_connector,
+)
+
+
+# Perf7 Wave 2 Prefill/TTFT: cuDNN MXFP8 prewarm + SM120 fused MLA->FP8/UE8M0 epilogue.
+def _p_prefill_mxfp8_cudnn_prewarm():
+    import prefill_mxfp8_cudnn
+
+    if not (prefill_mxfp8_cudnn.enabled() and prefill_mxfp8_cudnn.prewarm_enabled()):
+        raise _PatchSkip(f"{prefill_mxfp8_cudnn.ENV}=0 or {prefill_mxfp8_cudnn.ENV_PREWARM}=0")
+    return prefill_mxfp8_cudnn.install_prewarm()
+
+
+def _p_mla_prefill_fused_f8():
+    import mla_prefill_fused_f8
+
+    if not mla_prefill_fused_f8.enabled():
+        raise _PatchSkip(f"{mla_prefill_fused_f8.ENV}=0")
+    return mla_prefill_fused_f8.install()
+
+
+_on_import("vllm.v1.worker.gpu.model_runner", "prefill_mxfp8_cudnn_prewarm", _p_prefill_mxfp8_cudnn_prewarm)
+_on_import("vllm.models.deepseek_v4_1.nvidia.flashinfer_sparse", "mla_prefill_fused_f8", _p_mla_prefill_fused_f8)
+
+
+# Perf7 Wave 2 Decode/Spec Track C1: Chained 2-block DSpark (mode1_b1_self_kv).
+def _p_dspark_block2_sched():
+    import dspark_block2
+
+    if not dspark_block2.config_from_env().enabled:
+        raise _PatchSkip("DSV41_DSPARK_BLOCK2 is not 1")
+    state = dspark_block2.install_scheduler()
+    if state == "off":
+        raise _PatchSkip("DSV41_DSPARK_BLOCK2 is not 1")
+    return state
+
+
+def _p_dspark_block2_worker():
+    import dspark_block2
+
+    if not dspark_block2.config_from_env().enabled:
+        raise _PatchSkip("DSV41_DSPARK_BLOCK2 is not 1")
+    state = dspark_block2.install_worker()
+    if state == "off":
+        raise _PatchSkip("DSV41_DSPARK_BLOCK2 is not 1")
+    return state
+
+
+_on_import("vllm.v1.core.sched.scheduler", "dspark_block2_sched", _p_dspark_block2_sched)
+_on_import("vllm.v1.worker.gpu.model_runner", "dspark_block2_worker", _p_dspark_block2_worker)

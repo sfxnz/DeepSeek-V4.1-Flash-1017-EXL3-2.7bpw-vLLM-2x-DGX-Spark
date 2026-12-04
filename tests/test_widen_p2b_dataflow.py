@@ -275,10 +275,10 @@ class DataflowWiringTests(unittest.TestCase):
         self.assertEqual(stages[2], stages[1] + ["widen_p2b_kbits"])
         self.assertEqual(stages[3], stages[2] + ["widen_p2b_rows"])
         labels = [re.search(r'LABEL dsv41.recipe.patches="([^"]+)"', df).group(1).split(",") for df in (full, e14, e15, e16)]
-        # docker/Dockerfile (e21-perf6) supersedes e16's rows->rows32 and moe_prefill_tc->moe_prefill_tc_fp8 and adds later stages.
-        e21 = (ROOT / "docker/Dockerfile.e21").read_text()
-        e21_label = re.search(r'LABEL dsv41.recipe.patches="([^"]+)"', e21).group(1).split(",")
-        self.assertEqual(labels[0], e21_label)
+        # docker/Dockerfile (e22-perf7) supersedes e16's rows->rows32 and moe_prefill_tc->moe_prefill_tc_fp8 and adds later stages.
+        e22 = (ROOT / "docker/Dockerfile.e22").read_text()
+        e22_label = re.search(r'LABEL dsv41.recipe.patches="([^"]+)"', e22).group(1).split(",")
+        self.assertEqual(labels[0], e22_label)
         self.assertEqual(labels[0][:9], labels[3][:9])
         self.assertEqual(labels[0][9], "rows32")
         self.assertEqual([x for x in labels[2] if x != "kbits"], labels[1])

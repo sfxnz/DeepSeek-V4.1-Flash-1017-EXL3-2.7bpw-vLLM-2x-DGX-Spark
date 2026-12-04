@@ -250,7 +250,7 @@ class SitecustomizeWiringTests(unittest.TestCase):
         src = SITE.read_text()
         fat = src.index('_os_fat.environ["VLLM_EXL3_FAT_THRESHOLD"] = str(2**30)')
         self.assertLess(fat, src.index("load_general_plugins()"))
-        self.assertLess(fat, src.index("from vllm_exl3.exl3 import Exl3Config"))
+        self.assertLess(fat, src.index("import vllm_exl3.exl3 as _exl3_mod"))
 
     def test_manifest_goes_to_stderr_not_stdout(self) -> None:
         tree = ast.parse(SITE.read_text())

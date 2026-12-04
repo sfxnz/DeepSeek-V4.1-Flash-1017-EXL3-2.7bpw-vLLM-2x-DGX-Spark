@@ -106,12 +106,59 @@ CALL_NEW = """            native_out = _apply_native_fused_moe(
             layer._exl3_native_error = repr(exc)
             getattr(logger, "warning_once", logger.warning)("""
 
-_STATE = {"armed": True, "verify_left": DEFAULT_VERIFY, "engaged": False}
+_STATE = {
+    "armed": True,
+    "verify_left": DEFAULT_VERIFY,
+    "engaged": False,
+    "fuse_remap": False,
+    "remap_provider": None,
+    "remap_max_rows": 24,
+}
+
+# moe_prefill_tc.min_rows() >= 9 intercepts eager calls with m >= 9 and bypasses
+# _apply_native_fused_moe. Keep fused remap strictly on m <= 8 eager OR inside
+# CUDA graph capture (where moe_prefill_tc always falls back to native p2b).
+NATIVE_EAGER_REMAP_MAX_ROWS = 8
 
 
 def enabled(env=None) -> bool:
     env = os.environ if env is None else env
     return env.get("DSV41_MOE_PREP_FUSED", "0") == "1"
+
+
+def fuse_remap_enabled(env=None) -> bool:
+    env = os.environ if env is None else env
+    return (env.get("DSV41_MOE_PREP_FUSE_REMAP", "1") or "1").strip() == "1"
+
+
+def is_fused_remap_active() -> bool:
+    return bool(_STATE["armed"] and _STATE["fuse_remap"] and _STATE["remap_provider"] is not None)
+
+
+def fused_remap_max_rows() -> int:
+    return int(_STATE["remap_max_rows"])
+
+
+def should_fuse_remap_for(n_rows: int, capturing: bool | None = None) -> bool:
+    """Single predicate shared by dspark_adaptive.remap and MoePrep.__call__.
+
+    Returns True iff _moe_prep_kernel (not router remap) handles adaptive remap
+    for this batch size and execution mode:
+      - Eager m <= 8: moe_prefill_tc never intercepts (min_rows >= 9) -> fuse.
+      - Captured CUDA graph m <= remap_max_rows: moe_prefill_tc falls back -> fuse.
+      - Eager m >= 9: moe_prefill_tc may intercept -> router remap handles it.
+    """
+    if not is_fused_remap_active():
+        return False
+    if n_rows <= 0 or n_rows > _STATE["remap_max_rows"]:
+        return False
+    if n_rows <= NATIVE_EAGER_REMAP_MAX_ROWS:
+        return True
+    if capturing is None:
+        import torch
+
+        capturing = bool(torch.cuda.is_available() and torch.cuda.is_current_stream_capturing())
+    return bool(capturing)
 
 
 def verify_calls(env=None) -> int:
@@ -148,8 +195,9 @@ def _build_kernel(tl, triton):
     @triton.jit
     def _moe_prep_kernel(
         ids_ptr, w_ptr, x_ptr, sid_ptr, sw_ptr, xh_ptr,
-        n_ids, n_x, n_exp, x_programs,
-        IDS_BLOCK: tl.constexpr, X_BLOCK: tl.constexpr,
+        masked_ptr, src_ptr,
+        n_ids, n_x, n_exp, x_programs, topk,
+        IDS_BLOCK: tl.constexpr, X_BLOCK: tl.constexpr, HAS_REMAP: tl.constexpr,
     ):
         pid = tl.program_id(0)
         if pid < x_programs:
@@ -160,12 +208,24 @@ def _build_kernel(tl, triton):
         else:
             i_offs = (pid - x_programs) * IDS_BLOCK + tl.arange(0, IDS_BLOCK)
             i_mask = i_offs < n_ids
-            ids = tl.load(ids_ptr + i_offs, mask=i_mask, other=0).to(tl.int64)
+            if HAS_REMAP:
+                row = i_offs // topk
+                col = i_offs - row * topk
+                is_masked = tl.load(masked_ptr + row, mask=i_mask, other=0) != 0
+                src_row = tl.load(src_ptr + row, mask=i_mask, other=0)
+                id_offs = src_row * topk + col
+                ids = tl.load(ids_ptr + id_offs, mask=i_mask, other=0).to(tl.int64)
+            else:
+                is_masked = False
+                ids = tl.load(ids_ptr + i_offs, mask=i_mask, other=0).to(tl.int64)
             invalid = (ids < 0) | (ids >= n_exp)
             local = tl.where(invalid, n_exp, ids)
             safe = tl.minimum(tl.maximum(local, 0), n_exp - 1)
             valid = (local >= 0) & (local < n_exp)
-            w = tl.load(w_ptr + i_offs, mask=i_mask, other=0.0).to(tl.float32).to(tl.float16)
+            w_raw = tl.load(w_ptr + i_offs, mask=i_mask, other=0.0).to(tl.float32)
+            if HAS_REMAP:
+                w_raw = tl.where(is_masked, 0.0, w_raw)
+            w = w_raw.to(tl.float16)
             # half * half runs in float on CUDA and rounds once (torch opmath).
             wv = (w.to(tl.float32) * valid.to(tl.float32)).to(tl.float16)
             tl.store(sid_ptr + i_offs, safe.to(tl.int32), mask=i_mask)
@@ -196,18 +256,23 @@ class MoePrep:
         xh = x2d.to(dtype=torch.float16).contiguous()
         return safe_ids, safe_weights, xh
 
-    def fused(self, ids, weights, x2d, n_exp):
+    def fused(self, ids, weights, x2d, n_exp, masked=None, src=None):
         torch = self.torch
         safe_ids = torch.empty(ids.shape, dtype=torch.int32, device=ids.device)
         safe_weights = torch.empty(ids.shape, dtype=torch.float16, device=ids.device)
         xh = torch.empty(x2d.shape, dtype=torch.float16, device=x2d.device)
         n_ids, n_x = ids.numel(), x2d.numel()
+        topk = int(ids.shape[-1])
         x_programs = self.triton.cdiv(n_x, X_BLOCK)
         grid = (x_programs + self.triton.cdiv(n_ids, IDS_BLOCK),)
+        has_remap = masked is not None and src is not None
+        m_ptr = masked if has_remap else ids
+        s_ptr = src if has_remap else ids
         self.kernel[grid](
             ids, weights, x2d, safe_ids, safe_weights, xh,
-            n_ids, n_x, n_exp, x_programs,
-            IDS_BLOCK=IDS_BLOCK, X_BLOCK=X_BLOCK, num_warps=4,
+            m_ptr, s_ptr,
+            n_ids, n_x, n_exp, x_programs, topk,
+            IDS_BLOCK=IDS_BLOCK, X_BLOCK=X_BLOCK, HAS_REMAP=has_remap, num_warps=4,
         )
         return safe_ids, safe_weights, xh
 
@@ -225,6 +290,39 @@ class MoePrep:
             and weights.is_contiguous()
             and x2d.is_contiguous()
         )
+
+    def selftest_remap(self, device) -> bool:
+        """Bitwise check of fused adaptive remap vs (dspark_adaptive.remap -> stock)."""
+        torch = self.torch
+        if not _STATE["armed"] or torch.cuda.is_current_stream_capturing():
+            return False
+        g = torch.Generator(device=device).manual_seed(20261203)
+        for m in (1, 6, 12, 24):
+            ids = torch.randint(0, 384, (m, 6), device=device, generator=g, dtype=torch.int64)
+            ids.view(-1)[0] = -1
+            w = torch.rand(m, 6, device=device, generator=g, dtype=torch.float32)
+            w.view(-1)[1] = float("nan")
+            w.view(-1)[2] = float("inf")
+            x = (torch.randn(m, 5120, device=device, generator=g) * 3).to(torch.bfloat16)
+            masked = torch.zeros(m, dtype=torch.bool, device=device)
+            src = torch.arange(m, dtype=torch.int64, device=device)
+            if m >= 6:
+                masked[3:6] = True
+                src[3:6] = 0
+            if m >= 24:
+                masked[18:24] = True
+                src[18:24] = 18
+            ref_w = w.masked_fill(masked.unsqueeze(1), 0.0)
+            ref_ids = ids.index_select(0, src)
+            ref = self.stock(ref_ids, ref_w, x, 384, None)
+            out = self.fused(ids, w, x, 384, masked=masked, src=src)
+            if not (
+                torch.equal(out[0], ref[0])
+                and torch.equal(out[1].view(torch.int16), ref[1].view(torch.int16))
+                and torch.equal(out[2].view(torch.int16), ref[2].view(torch.int16))
+            ):
+                return False
+        return True
 
     def selftest_once(self, device) -> None:
         """Fused vs stock on synthetic routings, once, outside graph capture."""
@@ -257,12 +355,24 @@ class MoePrep:
         print("dsv41: moe prep fused self-check bit-exact (synthetic, m=1..8,12,16,24)", flush=True)
 
     def __call__(self, ids, weights, x2d, n_exp, expert_map):
+        masked = src = None
+        if should_fuse_remap_for(int(ids.shape[0])):
+            pair = _STATE["remap_provider"](int(ids.shape[0]))
+            if pair is not None:
+                masked, src = pair
         if not self.usable(ids, weights, x2d, expert_map):
+            if masked is not None and src is not None:
+                weights = weights.masked_fill(masked[: ids.shape[0]].unsqueeze(1), 0.0)
+                ids = ids.index_select(0, src[: ids.shape[0]])
             return self.stock(ids, weights, x2d, n_exp, expert_map)
-        out = self.fused(ids, weights, x2d, n_exp)
+        out = self.fused(ids, weights, x2d, n_exp, masked=masked, src=src)
         torch = self.torch
         if _STATE["verify_left"] > 0 and not torch.cuda.is_current_stream_capturing():
-            ref = self.stock(ids, weights, x2d, n_exp, expert_map)
+            ref_ids, ref_w = ids, weights
+            if masked is not None and src is not None:
+                ref_w = weights.masked_fill(masked[: ids.shape[0]].unsqueeze(1), 0.0)
+                ref_ids = ids.index_select(0, src[: ids.shape[0]])
+            ref = self.stock(ref_ids, ref_w, x2d, n_exp, expert_map)
             same = (
                 torch.equal(out[0], ref[0])
                 and torch.equal(out[1].view(torch.int16), ref[1].view(torch.int16))
@@ -273,6 +383,42 @@ class MoePrep:
                 return ref
             _STATE["verify_left"] -= 1
         return out
+
+
+def enable_fused_remap(provider, device, max_rows: int = 24, env=None) -> bool:
+    """Bind adaptive-verify remap buffers into _moe_prep_kernel after bitwise self-check."""
+    env = os.environ if env is None else env
+    if not fuse_remap_enabled(env) or not _STATE["armed"]:
+        return False
+    try:
+        import vllm_exl3.exl3 as exl3
+
+        prep = getattr(exl3, "_dsv41_moe_prep", None)
+        if prep is None or not getattr(exl3._apply_native_fused_moe, "_dsv41_moe_prep", False):
+            return False
+        if not prep.selftest_remap(device):
+            print("dsv41: moe prep fused remap DISABLED -> self-test mismatch; router remap stays", flush=True)
+            return False
+        eff_max = int(max_rows)
+        if env.get("DSV41_P2B_WIDE", "1") == "0" or env.get("DSV41_P2B_COOP", "0") != "2":
+            eff_max = min(eff_max, NATIVE_EAGER_REMAP_MAX_ROWS)
+        else:
+            native_mod = exl3._load_native_exl3_ext() if hasattr(exl3, "_load_native_exl3_ext") else None
+            wide_cap = int(getattr(native_mod, "P2B_WIDE_ROWS", 0) or 0) if native_mod is not None else 0
+            if wide_cap > 0:
+                eff_max = min(eff_max, max(NATIVE_EAGER_REMAP_MAX_ROWS, wide_cap))
+        _STATE["remap_provider"] = provider
+        _STATE["remap_max_rows"] = eff_max
+        _STATE["fuse_remap"] = True
+        print(
+            f"dsv41: moe prep fused adaptive remap engaged (max_rows={eff_max}, "
+            f"eager_max={NATIVE_EAGER_REMAP_MAX_ROWS}; 80 router remap launches/step eliminated in graphs)",
+            flush=True,
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"dsv41: moe prep fused remap skipped ({exc!r}); router remap stays", flush=True)
+        return False
 
 
 def install() -> str:

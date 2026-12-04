@@ -197,6 +197,16 @@ class AdaptiveVerify:
         self.iota = torch.arange(max_num_tokens, dtype=torch.int64, device=device)
         # Routing source row per input row: itself, or its anchor when masked (src[t] <= t).
         self.src = self.iota.clone()
+        # Optional: when moe_prep_fused fuses masked/src into _moe_prep_kernel for native
+        # decode rows <= fused_remap_max_rows, skip the separate router remap launches.
+        self.fused_remap_max_rows = 0
+        self._fused_remap_active_fn = None
+        self._fused_remap_for_fn = None
+
+    def get_remap_buffers(self, n_rows: int):
+        if n_rows > self.src.numel():
+            return None
+        return self.masked, self.src
 
     def prepare(self, input_batch) -> None:
         """Before the target forward: mark the masked input rows of this step."""
@@ -210,7 +220,15 @@ class AdaptiveVerify:
         self.step_len.copy_(self.verify_len)
         rows = input_batch.logits_indices
         local = input_batch.expanded_local_pos
-        cut = local > self.step_len[input_batch.expanded_idx_mapping]
+        # When SAM extends a request past k_base (local > self.k) and all k_base
+        # DSpark drafts passed confidence (cap == k and step_len == k), leave the SAM
+        # tail unmasked; if cap < k (explicit VERIFY_MAX) or confidence cut early, mask.
+        req_step_len = self.step_len[input_batch.expanded_idx_mapping]
+        if self.cap >= self.k:
+            eff_len = torch.where(req_step_len >= self.k, torch.full_like(req_step_len, 1_000_000), req_step_len)
+        else:
+            eff_len = req_step_len
+        cut = local > eff_len
         self.masked[rows] = cut
         self.src[rows] = torch.where(cut, rows - local, rows)
 
@@ -219,6 +237,20 @@ class AdaptiveVerify:
         n = topk_ids.shape[0]
         if n > self.src.numel():
             return topk_weights, topk_ids
+        if getattr(self, "_fused_remap_for_fn", None) is not None:
+            if self._fused_remap_for_fn(n):
+                return topk_weights, topk_ids
+        elif (
+            self.fused_remap_max_rows > 0
+            and n <= self.fused_remap_max_rows
+            and (self._fused_remap_active_fn is None or self._fused_remap_active_fn())
+        ):
+            if n < 9:
+                return topk_weights, topk_ids
+            import torch
+
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                return topk_weights, topk_ids
         return (
             topk_weights.masked_fill(self.masked[:n].unsqueeze(1), 0.0),
             topk_ids.index_select(0, self.src[:n]),
@@ -226,7 +258,14 @@ class AdaptiveVerify:
 
     def mask_drafts(self, draft_sampled, expanded_idx_mapping, expanded_local_pos):
         """Rejection-sampler input: a masked row's draft id becomes -1 (prepare's predicate and widths)."""
-        cut = expanded_local_pos > self.step_len[expanded_idx_mapping]
+        import torch
+
+        req_step_len = self.step_len[expanded_idx_mapping]
+        if self.cap >= self.k:
+            eff_len = torch.where(req_step_len >= self.k, torch.full_like(req_step_len, 1_000_000), req_step_len)
+        else:
+            eff_len = req_step_len
+        cut = expanded_local_pos > eff_len
         return draft_sampled.masked_fill(cut, -1)
 
     def tau_for(self, num_reqs: int):
@@ -312,6 +351,15 @@ def arm(runner, env) -> str:
         router._dsv41_av_remap = state.remap
     runner.speculator.enable_adaptive_verification = True  # confidences in the draft graph
     _STATE = state
+    try:
+        import moe_prep_fused as _mpf
+
+        if _mpf.enable_fused_remap(state.get_remap_buffers, runner.device, max_rows=24, env=env):
+            state.fused_remap_max_rows = _mpf.fused_remap_max_rows()
+            state._fused_remap_active_fn = _mpf.is_fused_remap_active
+            state._fused_remap_for_fn = _mpf.should_fuse_remap_for
+    except Exception:  # noqa: BLE001 - router remap stays cleanly if moe_prep_fused is absent
+        pass
     mode = "A/A, nothing masked" if not any(taus) and not tau_matrix and cap == k else "masking"
     mat_desc = f" tau_matrix={env.get(ENV_TAU_MATRIX, '').strip()}" if tau_matrix else ""
     print(

@@ -17,11 +17,13 @@ third-party components and upstream contributions:
 
 3. vLLM base container and upstream vLLM backports
    - Base image: vllm/vllm-openai:deepseekv41-flash-0909
-     (sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58)
+     (sha256:d84a123255b822fc22508635218000187221794f59c0694c33b0650d1e377d58,
+     vLLM v0.1.dev20904+g179dd0fa9)
    - Upstream repo: https://github.com/vllm-project/vllm
    - Adapted backports: PR #60996 (packed KV cache groups and batched SWA
-     metadata), v0.32rc1 ragged indexer decode guard, and CED decoder replay
-     (#58132 / #59532 / #59894).
+     metadata), v0.32rc1 ragged indexer decode guard, CED decoder replay
+     (#58132 / #59532 / #59894), and fused_inv_rope_fp8_quant.py math adapted
+     in docker/patch/prefill_mxfp8_cudnn.py and mla_prefill_fused_f8.
    - License: Apache License 2.0 (vLLM) + NVIDIA CUDA EULA (container CUDA
      runtime components).
 
@@ -46,12 +48,28 @@ third-party components and upstream contributions:
      sha256:7c31fa6ed6ff8319670fa6efdf682e724f4e78f76218f6d08dfc4c0d6f47a071)
    - License: MIT License
 
-7. Vendored evaluation datasets (see tests/quality/README.md)
+7. FlashInfer (cuDNN MXFP8 GEMM backend and SM120 sparse MLA headers)
+   - Source: https://github.com/flashinfer-ai/flashinfer
+   - Pinned version: v0.6.18 (commit 39c024e2b5a17679ce442c7a31fd10e13e07df2b)
+   - Usage: mm_mxfp8 cuDNN backend dispatch (prefill_mxfp8_cudnn.py) and
+     sparse_mla_sm120/prefill_kernel.cuh derived in
+     docker/patch/mla_prefill_fused_f8.{cuh,cu,py}.
+   - License: Apache License 2.0 (FlashInfer) and BSD-3-Clause (NVIDIA
+     CUTLASS/SM120 headers).
+
+8. Vendored evaluation datasets (see tests/quality/README.md)
    - GSM8K (OpenAI): MIT License
    - MMLU (Dan Hendrycks et al.): MIT License
    - Project Gutenberg excerpts: Public Domain
 
-8. Community inspirations and references
+9. Community inspirations and algorithmic references
+   - Snowflake ArcticInference (https://github.com/snowflakedb/ArcticInference,
+     commit aca5d9a8a62474035c15d114d40a01abc8c94b51, Apache License 2.0):
+     inspiration for Suffix Automaton speculative draft extension
+     (docker/patch/sam_draft_ext.py).
+   - Blumer, A., Blumer, J., Haussler, D., Ehrenfeucht, A., Chen, M. T., and
+     Seiferas, J. (1985): online linear-time Suffix Automaton construction
+     algorithm (Theoretical Computer Science 40, pp. 31-55).
    - MiaAI-Lab (https://github.com/MiaAI-Lab): post-load shard page-cache drop
      hygiene and prefix-cache retention interval observations on GB10 UMA.
    - Tech2Wild / Kai: disk-backed Engram safetensors read pattern.

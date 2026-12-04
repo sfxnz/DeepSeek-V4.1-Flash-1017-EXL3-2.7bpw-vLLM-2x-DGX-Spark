@@ -1,0 +1,12 @@
+=== ptoks 15..28 cliff check (:8001, max_tokens=1, 6 runs) ===
+vllm_8001 words=2 ptoks=[18, 17, 16, 16, 14, 17] med_ms=102.5 all=[120.5, 104.3, 109.7, 100.8, 91.8, 100.8]
+vllm_8001 words=4 ptoks=[21, 20, 21, 20, 20, 21] med_ms=116.6 all=[136.1, 156.8, 120.0, 113.2, 100.5, 110.2]
+vllm_8001 words=6 ptoks=[24, 23, 23, 24, 24, 23] med_ms=124.5 all=[123.7, 126.5, 126.2, 124.1, 124.9, 109.5]
+vllm_8001 words=7 ptoks=[26, 26, 26, 27, 24, 27] med_ms=127.4 all=[127.9, 122.8, 127.4, 1294.7, 113.9, 127.4]
+vllm_8001 words=8 ptoks=[28, 28, 28, 27, 29, 30] med_ms=131.2 all=[127.3, 152.8, 134.4, 122.7, 136.5, 128.1]
+vllm_8001 words=9 ptoks=[29, 29, 31, 29, 30, 29] med_ms=150.0 all=[186.6, 126.6, 1315.2, 161.5, 136.7, 138.5]
+=== stream=True max_tokens=16 TTFT (first_chunk_ms / first_content_ms) ===
+vllm_8001 stream16 words=2 first_chunk_med=127.2 content_med=127.3 content_all=[107.1, 176.7, 157.9, 103.2, 144.7, 109.9]
+vllm_8001 stream16 words=6 first_chunk_med=155.5 content_med=155.5 content_all=[163.9, 110.6, 170.0, 151.0, 112.2, 160.0]
+gw_8000 stream16 words=2 first_chunk_med=147.9 content_med=148.0 content_all=[143.2, 144.0, 168.7, 134.9, 155.2, 152.0]
+gw_8000 stream16 words=6 first_chunk_med=153.4 content_med=153.4 content_all=[154.4, 148.6, 226.9, 159.8, 152.4, 122.5]

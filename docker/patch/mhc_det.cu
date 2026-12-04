@@ -507,41 +507,10 @@ DEV void norm_coef(float* mixes_s, const float* __restrict__ mixes_p, const floa
   if (lane == 0) PROFN(4);
 }
 
-// layer_input half (256 threads per token, lt = 0..255, named barrier 1): needs only the post
-// output (residual) and the carried pre-mix. The caller orders it after the post.
-DEV void norm_li(u16* rounded_s, float* part_s, float* rsqrt_s, const u16* __restrict__ residual,
-                 const float* __restrict__ pre_mix_in, const u16* __restrict__ norm_w, u16* __restrict__ layer_input,
-                 const float norm_eps, const int tok, const int lt, const bool wait_first) {
-  uint2 wv[5];  // norm weight, fetched first (a weight: independent of the primary)
-#pragma unroll
-  for (int q = 0; q < 5; ++q) wv[q] = ldcg_u2(norm_w + 4 * (lt + 256 * q));
-  if (wait_first) pdl_wait();
-  float pre[4] = {1.f, 0.f, 0.f, 0.f};
-  if (pre_mix_in != nullptr) {
-    const float4 pm = *(const float4*)(pre_mix_in + tok * 4);
-    pre[0] = pm.x; pre[1] = pm.y; pre[2] = pm.z; pre[3] = pm.w;
-  }
-  const u16* rb = residual + (size_t)tok * 4 * NORM_H;
-  // weighted stream sum, bf16 round: 5 chunks of 4 positions per thread (p = 4*(lt + 256q))
-#pragma unroll
-  for (int q = 0; q < 5; ++q) {
-    const int p = 4 * (lt + 256 * q);
-    uint2 xv[4];
-#pragma unroll
-    for (int hc = 0; hc < 4; ++hc) xv[hc] = ldcg_u2(rb + hc * NORM_H + p);
-    float ol[4];
-#pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      float acc = 0.f;
-#pragma unroll
-      for (int hc = 0; hc < 4; ++hc) {
-        const u32 w = (e < 2) ? xv[hc].x : xv[hc].y;
-        acc = __fmaf_rn(pre[hc], (e & 1) ? bf16_hi(w) : bf16_lo(w), acc);
-      }
-      ol[e] = acc;
-    }
-    *(uint2*)(rounded_s + p) = make_uint2(bf16x2_rn(ol[0], ol[1]), bf16x2_rn(ol[2], ol[3]));
-  }
+// Shared tail of norm_li and fused mhc_det_post_norm_li: TileLang sumsq order + rsqrt + norm scale.
+DEV void norm_li_finish_from_rounded(u16* rounded_s, float* part_s, float* rsqrt_s, const uint2 (&wv)[5],
+                                     u16* __restrict__ layer_input, const float norm_eps, const int tok,
+                                     const int lt) {
   bar_named(1, 256);
   if (lt < 64) {
     float acc[16];
@@ -594,6 +563,44 @@ DEV void norm_li(u16* rounded_s, float* part_s, float* rsqrt_s, const u16* __res
   pdl_trigger();
 }
 
+// layer_input half (256 threads per token, lt = 0..255, named barrier 1): needs only the post
+// output (residual) and the carried pre-mix. The caller orders it after the post.
+DEV void norm_li(u16* rounded_s, float* part_s, float* rsqrt_s, const u16* __restrict__ residual,
+                 const float* __restrict__ pre_mix_in, const u16* __restrict__ norm_w, u16* __restrict__ layer_input,
+                 const float norm_eps, const int tok, const int lt, const bool wait_first) {
+  uint2 wv[5];  // norm weight, fetched first (a weight: independent of the primary)
+#pragma unroll
+  for (int q = 0; q < 5; ++q) wv[q] = ldcg_u2(norm_w + 4 * (lt + 256 * q));
+  if (wait_first) pdl_wait();
+  float pre[4] = {1.f, 0.f, 0.f, 0.f};
+  if (pre_mix_in != nullptr) {
+    const float4 pm = *(const float4*)(pre_mix_in + tok * 4);
+    pre[0] = pm.x; pre[1] = pm.y; pre[2] = pm.z; pre[3] = pm.w;
+  }
+  const u16* rb = residual + (size_t)tok * 4 * NORM_H;
+  // weighted stream sum, bf16 round: 5 chunks of 4 positions per thread (p = 4*(lt + 256q))
+#pragma unroll
+  for (int q = 0; q < 5; ++q) {
+    const int p = 4 * (lt + 256 * q);
+    uint2 xv[4];
+#pragma unroll
+    for (int hc = 0; hc < 4; ++hc) xv[hc] = ldcg_u2(rb + hc * NORM_H + p);
+    float ol[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      float acc = 0.f;
+#pragma unroll
+      for (int hc = 0; hc < 4; ++hc) {
+        const u32 w = (e < 2) ? xv[hc].x : xv[hc].y;
+        acc = __fmaf_rn(pre[hc], (e & 1) ? bf16_hi(w) : bf16_lo(w), acc);
+      }
+      ol[e] = acc;
+    }
+    *(uint2*)(rounded_s + p) = make_uint2(bf16x2_rn(ol[0], ol[1]), bf16x2_rn(ol[2], ol[3]));
+  }
+  norm_li_finish_from_rounded(rounded_s, part_s, rsqrt_s, wv, layer_input, norm_eps, tok, lt);
+}
+
 #define NORM_ARGS                                                                                        \
   const float *__restrict__ mixes_p, const float *__restrict__ sqr_p, const float *__restrict__ hc_scale, \
       const float *__restrict__ hc_base, const u16 *__restrict__ residual, const float *__restrict__ pre_mix_in, \
@@ -633,4 +640,89 @@ extern "C" __global__ void __launch_bounds__(32, 1) mhc_det_norm_coef(NORM_ARGS)
   __shared__ float mixes_s[24];
   norm_coef(mixes_s, mixes_p, sqr_p, hc_scale, hc_base, post_mix, comb_mix, pre_mix_out, T, rms_numel, rms_eps,
             hc_pre_eps, sk_eps, post_mult, sk_repeat, blockIdx.x, threadIdx.x);
+}
+
+// Perf7 Track B3(c): Fused mhc_det_post + mhc_det_norm_li (1 launch per token, 256 threads).
+// Computes out_resid[tok, 0..3, 0..5119] with the exact FMA chain and bf16x2_rn rounding of
+// mhc_det_post, stores it for the deferred prenorm GEMM, and feeds the exact register bf16
+// words directly into the norm_li collapse + RMSNorm without re-reading out_resid from memory.
+extern "C" __global__ void __launch_bounds__(256, 1)
+    mhc_det_post_norm_li(const float* __restrict__ comb, const u16* __restrict__ resid,
+                         const float* __restrict__ post, const u16* __restrict__ xin,
+                         u16* __restrict__ out_resid, const float* __restrict__ pre_mix_in,
+                         const u16* __restrict__ norm_w, u16* __restrict__ layer_input,
+                         const float norm_eps) {
+  __shared__ __align__(16) u16 rounded_s[NORM_H];
+  __shared__ float part_s[64];
+  __shared__ float rsqrt_s;
+  const int tok = blockIdx.x;
+  const int lt = threadIdx.x;
+
+  uint2 wv[5];
+#pragma unroll
+  for (int q = 0; q < 5; ++q) wv[q] = ldcg_u2(norm_w + 4 * (lt + 256 * q));
+
+  pdl_wait();
+
+  const float4 a0 = *(const float4*)(comb + tok * 16 + 0);
+  const float4 a1 = *(const float4*)(comb + tok * 16 + 4);
+  const float4 a2 = *(const float4*)(comb + tok * 16 + 8);
+  const float4 a3 = *(const float4*)(comb + tok * 16 + 12);
+  const float4 cc = *(const float4*)(post + tok * 4);
+  const float a[4][4] = {{a0.x, a0.y, a0.z, a0.w}, {a1.x, a1.y, a1.z, a1.w},
+                         {a2.x, a2.y, a2.z, a2.w}, {a3.x, a3.y, a3.z, a3.w}};
+  const float c[4] = {cc.x, cc.y, cc.z, cc.w};
+
+  float pre[4] = {1.f, 0.f, 0.f, 0.f};
+  if (pre_mix_in != nullptr) {
+    const float4 pm = *(const float4*)(pre_mix_in + tok * 4);
+    pre[0] = pm.x; pre[1] = pm.y; pre[2] = pm.z; pre[3] = pm.w;
+  }
+
+  const u16* xin_tok = xin + (size_t)tok * NORM_H;
+  const u16* old_rb = resid + (size_t)tok * 4 * NORM_H;
+  u16* out_rb = out_resid + (size_t)tok * 4 * NORM_H;
+
+#pragma unroll
+  for (int q = 0; q < 5; ++q) {
+    const int p = 4 * (lt + 256 * q);
+    const uint2 dv = ldcg_u2(xin_tok + p);
+    float d[4] = {bf16_lo(dv.x), bf16_hi(dv.x), bf16_lo(dv.y), bf16_hi(dv.y)};
+    float b[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint2 bv = ldcg_u2(old_rb + (size_t)i * NORM_H + p);
+      b[i][0] = bf16_lo(bv.x);
+      b[i][1] = bf16_hi(bv.x);
+      b[i][2] = bf16_lo(bv.y);
+      b[i][3] = bf16_hi(bv.y);
+    }
+    uint2 xv[4];
+#pragma unroll
+    for (int o = 0; o < 4; ++o) {
+      float v[4];
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        float acc = __fmaf_rn(c[o], d[e], __fmul_rn(a[0][o], b[0][e]));
+#pragma unroll
+        for (int i = 1; i < 4; ++i) acc = __fmaf_rn(a[i][o], b[i][e], acc);
+        v[e] = acc;
+      }
+      xv[o] = make_uint2(bf16x2_rn(v[0], v[1]), bf16x2_rn(v[2], v[3]));
+      *(uint2*)(out_rb + (size_t)o * NORM_H + p) = xv[o];
+    }
+    float ol[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      float acc = 0.f;
+#pragma unroll
+      for (int hc = 0; hc < 4; ++hc) {
+        const u32 w = (e < 2) ? xv[hc].x : xv[hc].y;
+        acc = __fmaf_rn(pre[hc], (e & 1) ? bf16_hi(w) : bf16_lo(w), acc);
+      }
+      ol[e] = acc;
+    }
+    *(uint2*)(rounded_s + p) = make_uint2(bf16x2_rn(ol[0], ol[1]), bf16x2_rn(ol[2], ol[3]));
+  }
+  norm_li_finish_from_rounded(rounded_s, part_s, &rsqrt_s, wv, layer_input, norm_eps, tok, lt);
 }

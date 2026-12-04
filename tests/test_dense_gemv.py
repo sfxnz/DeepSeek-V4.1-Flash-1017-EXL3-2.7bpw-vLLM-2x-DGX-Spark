@@ -90,6 +90,8 @@ class EnvTests(unittest.TestCase):
         self.assertEqual(self.mod.pick(buckets, 9), (1, 2, 16))
         self.assertEqual(self.mod.pick(buckets, 16), (1, 2, 16))
         self.assertIsNone(self.mod.pick(buckets, 17))
+        self.assertIsNone(self.mod.pick(buckets, 33))
+        self.assertEqual(self.mod.pick(self.mod.CONFIGS[(15360, 5120)][3], 4), (2, 2, 4))
         self.assertIsNone(self.mod.pick(self.mod.CONFIGS[(15360, 5120)][3], 6))
 
     def test_maybe_apply_is_inert_without_armed_state(self) -> None:

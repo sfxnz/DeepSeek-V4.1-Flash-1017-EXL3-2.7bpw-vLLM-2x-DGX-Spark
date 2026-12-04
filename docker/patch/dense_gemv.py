@@ -69,8 +69,11 @@ LOG_DISARMED = ("; b12x stays", "; fp8_einsum stays")
 
 # (K, N) per rank at TP=2 -> (name, KC, scale mode, ((max_m, W, S, MR), ...)).
 # Scale mode 0 = one scale per 32 rows, 1 = per-row (lm_head pack). Each tuple
-# is a kernel config compiled into dense_gemv_kernel.cu (kTable); picked from
-# cold sweeps (M<=8 from perf1, M<=16/20 from perf4, engram_wkv_tp + wo_b/wo_a M=20 + shared_down M=24 from perf5).
+# is a kernel config compiled into dense_gemv_kernel.cu (kTable). Restored to the
+# measured fast crossover boundaries vs FlashInfer b12x (Perf7 Wave 1 nsys diff
+# proved M=24 streaming-ring regressed C4 dense GEMM/GEMV by +3.50 ms/step and
+# main_proj M=6..16 regressed C1; keeping M=24/32 on faster b12x while retaining
+# STREAM_ACT support in dense_gemv_kernel.cu).
 CONFIGS = {
     (5120, 1792): ("qkv_a", 512, 0, ((4, 4, 2, 4), (8, 3, 2, 8), (16, 1, 2, 16))),
     (1280, 16384): ("wq_b", 640, 0, ((8, 2, 2, 8), (16, 2, 2, 16), (20, 2, 2, 20))),
