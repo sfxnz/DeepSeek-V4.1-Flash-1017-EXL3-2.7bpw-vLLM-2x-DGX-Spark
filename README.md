@@ -1,18 +1,20 @@
-> [!NOTE]
-> **Newer flagship available:** Run [DeepSeek-V4.1-Flash-1214 EXL3 (58.61 tok/s C1 prose, 5,000 tok/s 64K prefill, 50.7 s cold boot)](https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark).
-> Browse all 1x and 2x NVIDIA DGX Spark recipes in [**spark-recipes**](https://github.com/sfxnz/spark-recipes).
+![DEEPSEEK V4.1 · Flash 1017 / 2.70 bpw EXL3 / vLLM / 2× DGX Spark](assets/hero.svg)
+
+[Recipes](https://github.com/sfxnz/spark-recipes) · [Fit Explorer](https://huggingface.co/spaces/sfxnz/dgx-spark-fit-explorer) · [Weights](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3) · [X](https://x.com/sfxnz)
 
 # DeepSeek-V4.1-Flash-1017 EXL3 (2.7 bpw) on 2× DGX Spark
+
+For new deployments, see [DeepSeek V4.1 Flash 1214](https://github.com/sfxnz/DeepSeek-V4.1-Flash-1214-EXL3-2.78bpw-vLLM-2x-DGX-Spark).
 
 Serve [deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017) across two NVIDIA DGX Spark (GB10) nodes at tensor-parallel 2 using vLLM, DSpark speculative decoding, and the full DeepSeek API gateway (Chat Completions, Anthropic Messages, OpenAI Responses, tool calls, vision, reasoning).
 
 - **Weight pack:** [sfxnz/DeepSeek-V4.1-Flash-1017-EXL3](https://huggingface.co/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3) @ `2.7bpw-mcg-hq` (mixed-K 2/3/4 EXL3 MCG routed experts, source MXFP8 dense/lm_head, NVMe Engram)
 - **Image:** `dsv41-flash-exl3-sm121:e22-perf7` | **Served model:** `deepseek-ai/DeepSeek-V4.1-Flash-1017`
-- **Headline (`e22-perf7`):** **3.04M lossless FP8 KV tokens** (`8.0 GiB`, `6.08×` @ 500K, `+33.3%`) | **2,684 / 4,059 / 4,499-4,572 tok/s** cold prefill (4K / 16K / 64K, `+14.3%` / `+16.1%`) | **53.9 / 120.9 tok/s** C1 greedy (**41.2** L.A.I.L) | **279.3 tok/s** C4 structured & **102.4** C4 prose | **91.0 ms** short TTFT (`:8000`) | **66.0 s** ready @ 8 GiB (**60.8 s** @ 6 GiB, `18.87 GB/s = 99.3%` co-load SOL) | **14/14 full / 8/8 API / GSM8K 98% / MMLU 92.5% / 9/9 needles / 0 sanitizer errors**
+- **Headline (`e22-perf7`):** **3.04M lossless FP8 KV tokens** (`8.0 GiB`, `6.08×` @ 500K, `+33.3%`) | **2,684 / 4,059 / 4,499-4,572 tok/s** cold prefill (4K / 16K / 64K, `+14.3%` / `+16.1%`) | **91.0 ms** short TTFT (`:8000`) | **66.0 s** ready @ 8 GiB (**60.8 s** @ 6 GiB, `18.87 GB/s = 99.3%` co-load SOL) | **14/14 full / 8/8 API / GSM8K 98% / MMLU 92.5% / 9/9 needles / 0 sanitizer errors**
 
 ## Quick Start
 
-Clone on the head node (`spark1`) and run `./run.sh`. The default branch is `main`.
+Clone on the head node and run `./run.sh`. The default branch is `main`.
 
 ```bash
 git clone https://github.com/sfxnz/DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw-vLLM-2x-DGX-Spark.git
@@ -21,15 +23,15 @@ cd DeepSeek-V4.1-Flash-1017-EXL3-2.7bpw-vLLM-2x-DGX-Spark
 ```
 
 That is all you need to run. On first launch, `./run.sh` automatically:
-1. Builds `dsv41-flash-exl3-sm121:e22-perf7` on the head node (or layers `Dockerfile.e22` if `e21-perf6` is already present) and streams it to the worker (`spark2`). Set `AUTO_BUILD_IMAGE=0` to disable auto-build/sync.
+1. Builds `dsv41-flash-exl3-sm121:e22-perf7` on the head node (or layers `Dockerfile.e22` if `e21-perf6` is already present) and streams it to the worker. Set `AUTO_BUILD_IMAGE=0` to disable auto-build/sync.
 2. Downloads the `2.7bpw-mcg-hq` weight pack (405.1 GB) on both nodes via `hf` with xet enabled (`SKIP_DOWNLOAD=1` skips downloads).
 3. Downloads and sha256-verifies the pinned `deepseek-recipe` 0.2.0 API gateway wheel on the head node.
 4. Launches TP=2 vLLM (on `127.0.0.1:8001`) + the DeepSeek API gateway (on `0.0.0.0:8000`), audits every patch, and runs warmup.
 
 ### Prerequisites
 - Two DGX Spark nodes with exclusive GPUs, Docker, and `hf` (or `huggingface-cli`) installed on both nodes.
-- Passwordless SSH from head to worker (`WORKER_HOST=spark2`) and ~450 GB free disk per node.
-- Direct ConnectX link up between the two nodes. Defaults assume `HEAD_IP=10.100.8.1`, `WORKER_HOST=spark2`, `IFACE=enp1s0f1np1`, and dual-rail RoCE `HCA=rocep1s0f1,roceP2p1s0f1` (`NCCL_CROSS_NIC=0`). Export those variables before `./run.sh` if your fabric differs (check active `(Up)` devices with `ibdev2netdev`).
+- Passwordless SSH from head to worker (`WORKER_HOST`) and ~450 GB free disk per node.
+- Direct ConnectX link up between the two nodes. Set `HEAD_IP` and `WORKER_HOST` for your pair. Check `IFACE=enp1s0f1np1`, and dual-rail RoCE `HCA=rocep1s0f1,roceP2p1s0f1` (`NCCL_CROSS_NIC=0`). Export those variables before `./run.sh` if your fabric differs (check active `(Up)` devices with `ibdev2netdev`).
 
 ### Verify and Stop
 
@@ -52,25 +54,24 @@ Measured on `e22-perf7` (`2026-12-04`, `DROP_HOST_CACHES=1 SKIP_DOWNLOAD=1 AUDIT
 
 | Metric | `e22-perf7` (current) | `e21-perf6` | `e20-perf5` |
 |---|---|---|---|
-| **C1 Prose Decode** (L.A.I.L 512 tok, t=0.2) | **41.2 tok/s** (`41.0-42.5`, `+0.8%`) | 40.9 tok/s (40.3-41.9) | 39.4-42.2 tok/s |
-| **C1 Greedy** (`bench_decode.py` prose / structured) | **53.9 / 120.9 tok/s** (pk **59.3 / 124.2**, `+6.5% / +17.1%`) | 50.6 / 103.2 tok/s (52.3 / 57.0 ms/step) | 51.7 / 105.5 tok/s (52.1 / 55.7 ms/step) |
-| **C4 Aggregate** (4 distinct streams, prose / structured) | **102.4 / 279.3 tok/s** (96.9 / 85.1 ms/step, `+0.5% / +1.9%`) | 101.9 / 274.2 tok/s (TTFT 233 ms) | 98.1-107.1 / 275.3-276.2 tok/s (TTFT 226 ms) |
 | **Cold Prefill** (`pp_novel`, 4K / 16K / 64K) | **2,684 / 4,059 / 4,499-4,572 tok/s** (`+2.0% / +14.3% / +16.1%`) | 2,632 / 3,550 / 3,876-3,888 tok/s | 2,405 / 3,326 / 3,568-3,661 tok/s |
 | **Short-Prompt Cold TTFT** (`max_tokens=1`, `:8000` words=2 / 6) | **91.0 / 118.1 ms** (min **89.1 ms**, `-12.2%`; 0 DSpark kernels) | 103.6 / 119.2 ms (15-26 tok) | 135.3 ms (27 tok) |
-| **KV Cache Capacity** (500K window, batch 8192) | **3,038,615 tokens** (`8.0 GiB` lossless FP8, `6.08×`, `+33.3%`; 4x256K soak PASS, 0 B `spark2` swap) | 2,278,965 tokens (`6.0 GiB`, `4.56×`; soak 304.1 s) | 2,278,965 tokens (`6.0 GiB`, `4.56×`; soak 338.5 s) |
+| **KV Cache Capacity** (500K window, batch 8192) | **3,038,615 tokens** (`8.0 GiB` lossless FP8, `6.08×`, `+33.3%`; 4x256K soak PASS, 0 B of worker swap) | 2,278,965 tokens (`6.0 GiB`, `4.56×`; soak 304.1 s) | 2,278,965 tokens (`6.0 GiB`, `4.56×`; soak 338.5 s) |
 | **Cold Startup** (`DROP_HOST_CACHES=1`, `WARMUP=1`) | **66.0 s** ready / **82.3 s** total @ 8 GiB (**60.8 s / 73.6 s** @ 6 GiB, `-24.5%`; co-load **18.87 GB/s = 99.3% SOL**) | 80.5 s ready / 87.2 s idle | 91.3 s ready / 96.7 s idle |
 | **Quality & Hardware Audit** (`--full` + `--api` + sanitizer + soak) | **PASS** (14/14 full, 8/8 API, NLL `0.14583`, GSM8K `98%`, think `97.5%`, MMLU `92.54%` [211/228], tools `100%`, needle `9/9`, vision `Red`, `served_kl 0.0260`, `0/0` sanitizer errors, `1.024M`-tok soak PASS) | PASS (14/14 full, 8/8 API, NLL `0.144616`, GSM8K `97%`, MMLU `90.8%`, needle `9/9`) | PASS (NLL `0.144748`, GSM8K `98%`, MMLU `92.1%`, needle `9/9`) |
 
-<!-- BEGIN generated measured from recipe.yaml — edit recipe.yaml and run kit/render.py -->
-| Phase | Concurrency | Decode tok/s (median per stream) | Aggregate tok/s | TTFT p50 |
-|---|---|---:|---:|---:|
-| prose | 1 | 53.9 | 53.9 | 0.18 s |
-| prose | 2 | 38.5 | 74.6 | 0.21 s |
-| structured | 1 | 120.9 | 120.9 | 0.16 s |
-| structured | 2 | 91.7 | 183.4 | 0.20 s |
-| prose_distinct | 4 | 26.9 | 102.4 | 0.28 s |
-| structured_distinct | 4 | 69.8 | 279.3 | 0.23 s |
-| lail_prose | 1 | 41.2 | 41.2 | 0.22 s |
+<!-- BEGIN generated measured from recipe.yaml - edit recipe.yaml and run kit/render.py -->
+Decode speed is pending a verified prose run at `T=0.7-1.0` with thinking on.
+
+| Phase | Concurrency | TTFT p50 |
+|---|---|---:|
+| prose | 1 | 0.18 s |
+| prose | 2 | 0.21 s |
+| structured | 1 | 0.16 s |
+| structured | 2 | 0.20 s |
+| prose_distinct | 4 | 0.28 s |
+| structured_distinct | 4 | 0.23 s |
+| lail_prose | 1 | 0.22 s |
 <!-- END generated measured -->
 
 ## API & Thinking
@@ -90,12 +91,12 @@ Port `8000` serves the DeepSeek API via `dsv41-api-gateway` (`deepseek-recipe` 0
 
 ## Memory & KV Cache
 
-Model weights take `96.38 GiB` resident per rank (Engram tables stay on NVMe via `DSV41_ENGRAM_DISK=1`, Vision + Aligner `925.55 MiB` load on-demand via `DSV41_VISION_LAZY_LOAD=1` + `DSV41_VISION_RANK0_ONLY=1` and free immediately after encoding, and Engram `W_kv` collapses 5x via `DSV41_ENGRAM_WKV_COLLAPSE=1`). Combined with packed KV groups (`DSV41_KV_PACKED_GROUPS=1`), in-process headless worker (`DSV41_HEADLESS_INPROC=1`, reclaiming `1.12 GiB` on `spark2`), CUDA-clean Zygote CoW fork (`DSV41_STARTUP_ZYGOTE=1`), `MM_PROCESSOR_CACHE_GB=0.25`, and post-load/post-capture memory trimming, **`8.0 GiB`** (`KV_CACHE_MEMORY=8589934592`) is the default verified swap-free lossless FP8 KV budget:
+Model weights take `96.38 GiB` resident per rank (Engram tables stay on NVMe via `DSV41_ENGRAM_DISK=1`, Vision + Aligner `925.55 MiB` load on-demand via `DSV41_VISION_LAZY_LOAD=1` + `DSV41_VISION_RANK0_ONLY=1` and free immediately after encoding, and Engram `W_kv` collapses 5x via `DSV41_ENGRAM_WKV_COLLAPSE=1`). Combined with packed KV groups (`DSV41_KV_PACKED_GROUPS=1`), in-process headless worker (`DSV41_HEADLESS_INPROC=1`, reclaiming `1.12 GiB` on the worker), CUDA-clean Zygote CoW fork (`DSV41_STARTUP_ZYGOTE=1`), `MM_PROCESSOR_CACHE_GB=0.25`, and post-load/post-capture memory trimming, **`8.0 GiB`** (`KV_CACHE_MEMORY=8589934592`) is the default verified swap-free lossless FP8 KV budget:
 
-| `KV_CACHE_MEMORY` | KV Tokens (500K ctx) | 500K Concurrency | Min `MemAvailable` (`spark1 / spark2`) | Soak Result |
+| `KV_CACHE_MEMORY` | KV Tokens (500K ctx) | 500K Concurrency | Min `MemAvailable` (head / worker) | Soak Result |
 |---|---:|---:|---|---|
-| `6.00 GiB` (`6442450944`, `e21-perf6`) | `2,278,965` | `4.56×` | `4.28 / 3.85 GiB` | PASS (4x256K soak, 0 preemptions, 0 B `spark2` swap-out) |
-| **`8.00 GiB` (`8589934592`, default)** | **`3,038,615`** | **`6.08×`** | **`4.57 / 4.40 GiB`** | **PASS (`e22-perf7`: 4x256K 1.024M-tok soak in `420.4 s`, 0 preemptions, 0 B `spark2` swap-out; post-soak Lazy Vision `Red` clean)** |
+| `6.00 GiB` (`6442450944`, `e21-perf6`) | `2,278,965` | `4.56×` | `4.28 / 3.85 GiB` | PASS (4x256K soak, 0 preemptions, 0 B of worker swap-out) |
+| **`8.00 GiB` (`8589934592`, default)** | **`3,038,615`** | **`6.08×`** | **`4.57 / 4.40 GiB`** | **PASS (`e22-perf7`: 4x256K 1.024M-tok soak in `420.4 s`, 0 preemptions, 0 B of worker swap-out; post-soak Lazy Vision `Red` clean)** |
 
 Pareto options at the same `8.0 GiB` UMA budget (zero extra RAM): set `PREFIX_CACHE_RETENTION_INTERVAL=8192` (~`3.67M` tokens) or `0` (~`4.61M` tokens, trading prefix-cache checkpoint density for higher total token capacity), or opt into `DSV41_NVME_KV_OFFLOAD=1` for contiguous `O_DIRECT` NVMe KV slab tiering beyond 128 GB UMA.
 
@@ -138,7 +139,7 @@ benches/micro.sh --contexts 4096 16384 65536 --runs 2
 <details>
 <summary>All serve defaults (generated from recipe.yaml)</summary>
 
-<!-- BEGIN generated defaults from recipe.yaml — edit recipe.yaml and run kit/render.py -->
+<!-- BEGIN generated defaults from recipe.yaml - edit recipe.yaml and run kit/render.py -->
 | Setting | Value |
 |---|---|
 | Image | `dsv41-flash-exl3-sm121:e22-perf7` |
@@ -207,8 +208,8 @@ python3 tools/download_official.py
 python3 tools/calib/data/build.py --out <data dir>/calib
 python3 tools/build_pack_1017.py plan --alloc tools/calib/alloc/expert_bits_2.70.json --hessian-mode real
 python3 tools/phase_c.py split --alloc tools/calib/alloc/expert_bits_2.70.json
-# Run phase_c.py run on spark1 and spark2, then assemble:
-python3 tools/build_pack_1017.py assemble --node spark1 --out <out dir> \
+# Run phase_c.py run on both nodes. Set HEAD_NODE to the head label used for the split.
+python3 tools/build_pack_1017.py assemble --node "$HEAD_NODE" --out <out dir> \
   --src ~/.cache/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/1bae0e1088993b9b82de08f59de5be5a34e42170
 ```
 
